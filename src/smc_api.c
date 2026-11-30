@@ -201,6 +201,18 @@ int SMC_InitAndStart(const char *netif_name)
                 printf("[SMC_API] SIM_BOOT_FAULT_MS: %s ms 后自动撤销注入\n", boot_fault_ms);
             }
         }
+        /* 重入 (RPC INIT_AND_START 再次调用, 既有"反向重启"路径): 仿真驱动器已被复位到上电态,
+         * RT 侧各轴必须跟着重新握手 — 否则仍处于运行态的轴会把"状态字不再是 Operation enabled"
+         * 判成运行期故障并置报警, 随后的 auto_on_init 回零被报警中止 (2026-11-30,
+         * verify_g28_intermediate T6 实测)。首次调用时 RT 线程尚未创建, 写入即初值。 */
+        for (int i = 0; i < AXIS_NUM; i++) {
+            g_axis[i].cia_step       = 0;
+            g_axis[i].cia_step_delay = 0;
+            g_axis[i].servo_state    = SERVO_IDLE;
+            g_axis[i].enable_wait_ms = 0;
+            g_axis[i].retry_count    = 0;
+            g_axis[i].hold_fixed     = 0;
+        }
     }
 
     if (!osal_thread_create_rt(&thread_rt, 128000, &ecat_thread_rt, NULL)) {
