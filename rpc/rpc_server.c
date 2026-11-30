@@ -44,6 +44,7 @@
 #include "opcua_server.h"      /* 契约 P4: opcua_server_start (OPC UA 4840 对外通道) */
 #include "param_store.h"       /* P1+P2: 机床参数档案 (kernel_init_hw 数据源) */
 #include "ecat_core.h"         /* P0-4a: ecat_set_expected_topo (拓扑校验) */
+#include "gl10_input.h"
 #include "limit_map.h"         /* Phase 1: 限位映射 runtime 表 (apply 11.8) */
 #include "plc_core.h"          /* P1 软 PLC: plc_core_download/get_state (0x0076/0x0079) */
 #include "periph_ai.h"         /* P1.5-1: AI 通道 (0x007C/0x007D + init) */
@@ -1821,7 +1822,7 @@ static int kernel_init_hw(const char *iface)
 
     /* 11.8 Phase 1 (2026-11-23): 机械轴限位输入来源 ([limit_src] → runtime 表)
      *     供 RPC 0x008C 诊断查询; 换站 = 改档案重启进程, 代码零改动。
-     *     本阶段诊断-only: 不接 RT/停机/报警, 真实 PDO 采样属后续阶段。
+     *     诊断来源为伺服仿真输入或 GL10 实机采样，映射结果供查询。
      *     kernel_init (非 hw 路径) 不 apply → 表保持零初始化 = 全 UNCONFIGURED */
     {
         LimitSrcCfg_t lmt[AXIS_NUM][2];
@@ -1866,7 +1867,18 @@ static int kernel_init_hw(const char *iface)
  * ================================================================== */
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && strcmp(argv[1], "--gl10-diag") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --gl10-diag IFACE\n", argv[0]);
+            return 2;
+        }
+        return gl10_probe(argv[2]);
+    }
+    /* Misplaced diagnostic options must never fall through to servo startup. */
+    for (int i = 1; i < argc; ++i)
+        if (argv[i][0] == '-') return 2;
     if (argc < 2) {
+        printf("      %s --gl10-diag IFACE     (GL10 static input commissioning)\n", argv[0]);
         printf("用法: sudo %s <EtherCAT网卡名|sim> [hw]\n", argv[0]);
         printf("      sudo %s sim                 (纯软件仿真, 无硬件)\n", argv[0]);
         printf("      sudo %s enp7s0              (实机, sim 默认参数, 调试用)\n", argv[0]);

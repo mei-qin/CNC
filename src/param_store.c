@@ -212,7 +212,7 @@ static int ps_parse_int_strict(const char *val, long *out)
  * @return 0=成功写 *out (LimitInput_t 值); -1=非法 */
 static int ps_limit_input_parse(const char *val, int *out)
 {
-    char buf[8];
+    char buf[16];
     size_t n = strlen(val);
     if (n == 0 || n >= sizeof(buf)) return -1;
     for (size_t i = 0; i < n; i++) buf[i] = (char)tolower((unsigned char)val[i]);
@@ -223,6 +223,14 @@ static int ps_limit_input_parse(const char *val, int *out)
     else if (strcmp(buf, "di4") == 0) *out = LMIN_DI4;
     else if (strcmp(buf, "nl")  == 0) *out = LMIN_NL;
     else if (strcmp(buf, "pl")  == 0) *out = LMIN_PL;
+    else if (strncmp(buf, "gl10_ch", 7) == 0) {
+        const char *ch = buf + 7;
+        if (!isdigit((unsigned char)ch[0]) || ch[0] == '0' ||
+            (ch[1] && (!isdigit((unsigned char)ch[1]) || ch[2]))) return -1;
+        int number = atoi(ch);
+        if (number < 1 || number > 16) return -1;
+        *out = LMIN_GL10_CH1 + number - 1;
+    }
     else return -1;
     return 0;
 }
@@ -478,7 +486,7 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
         if (strcmp(rest, "input") == 0) {
             int v;
             if (ps_limit_input_parse(val, &v) != 0) {
-                printf("[param_store] 行 %d: %s='%s' 非法 (di1..di4/nl/pl)\n",
+                printf("[param_store] 行 %d: %s='%s' 非法 (di1..di4/nl/pl/gl10_ch1..gl10_ch16)\n",
                        lineno, key, val);
                 return -1;
             }
@@ -786,8 +794,17 @@ static int ps_save_locked(const MachineProfile_t *p)
                 { "", "di1", "di2", "di3", "di4", "nl", "pl" };
             fprintf(fp, "%s_%s_slave=%d\n", p->axis_order[i], d == 0 ? "pos" : "neg",
                     p->limit_src_slave[i][d]);
+            int input = p->limit_src_input[i][d];
+            char channel[16];
+            const char *name;
+            if (limit_is_gl10(input)) {
+                snprintf(channel, sizeof(channel), "gl10_ch%d", 1 + input - LMIN_GL10_CH1);
+                name = channel;
+            } else {
+                name = inp_names[input];
+            }
             fprintf(fp, "%s_%s_input=%s\n", p->axis_order[i], d == 0 ? "pos" : "neg",
-                    inp_names[p->limit_src_input[i][d]]);
+                    name);
             fprintf(fp, "%s_%s_level=%s\n", p->axis_order[i], d == 0 ? "pos" : "neg",
                     p->limit_src_level[i][d] ? "high" : "low");
         }

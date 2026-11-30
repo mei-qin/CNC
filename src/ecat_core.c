@@ -1,4 +1,5 @@
 #include "ecat_core.h"
+#include "gl10_input.h"
 #include "global_def.h"
 #include "axis_ctrl.h"
 #include "planner.h"
@@ -418,6 +419,7 @@ static inline int rt_servo_axis_ready(int idx)
 static void rt_servo_bus_fault_latch(void)
 {
     int wk = wkc;
+    gl10_invalidate();
     atomic_store_explicit(&g_servo_bus_fault, 1, memory_order_release);
     atomic_fetch_add_explicit(&g_servo_bus_fault_seq, 1, memory_order_release);
     atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
@@ -521,6 +523,9 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 // 跳过 ec_sync (无物理 DC 时钟)
             } else {
                 wkc = ecx_receive_processdata(&ctx, EC_TIMEOUTRET);
+                gl10_publish_cycle(inOP && expectedWKC > 0 && wkc == expectedWKC &&
+                                   !atomic_load_explicit(&g_servo_bus_fault, memory_order_relaxed),
+                                   (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
             }
 
             /* ---- EtherCAT 工作计数监控 (2026-11-27) ----
@@ -2525,6 +2530,7 @@ int ecat_bus_recover(void)
         for (int s = 1; s <= ctx.slavecount; s++) {
             ec_slavet *sl = &ctx.slavelist[s];
             if (sl->state == EC_STATE_OPERATIONAL) continue;
+            if (gl10_is_coupler(sl)) gl10_invalidate();
             printf("[servo] 站 %d (%s) 状态 0x%02X, 尝试恢复\n",
                    s, ecat_slave_role_name(s), sl->state);
             if ((sl->state & 0x0f) != EC_STATE_SAFE_OP) {
@@ -2680,6 +2686,13 @@ void ecat_bringup(char *ifname)
     /* 从站角色表 (2026-11-27): 属于某轴从站表的是驱动器, 其余是非伺服 I/O 站。
      * 驱动器专属步骤 (PDO 重映射 / 0x1C32 / 0x60C2 / 0x6060) 只对轴从站执行。 */
     ecat_build_slave_roles();
+    for (int sid = 1; sid <= ctx.slavecount; ++sid) {
+        if (gl10_is_coupler(&ctx.slavelist[sid]) && strcmp(ecat_slave_role_name(sid), "IO") != 0) {
+            fprintf(stderr, "[GL10] Coupler at station %d overlaps a drive or exceeds topology capacity\n", sid);
+            ecx_close(&ctx);
+            exit(EXIT_FAILURE);
+        }
+    }
     int sdo_fail = 0;
 
     // TxPDO 重映射：添加 0x60F4 跟随误差到 PDO 输入（必须在 config_map_group 之前）
@@ -2735,7 +2748,17 @@ void ecat_bringup(char *ifname)
     }
 
     // SOEM 读取更新后的 PDO 映射，自动分配 IOmap 偏移
-    ecx_config_map_group(&ctx, IOmap, 0);
+    int mapped_bytes = ecx_config_map_group(&ctx, IOmap, 0);
+    if (mapped_bytes <= 0 || (size_t)mapped_bytes > sizeof(IOmap)) {
+        fprintf(stderr, "[ECAT] Invalid IOmap size: %d bytes\n", mapped_bytes);
+        ecx_close(&ctx);
+        exit(EXIT_FAILURE);
+    }
+    if (gl10_prepare_configured(&ctx) < 0) {
+        fprintf(stderr, "[GL10] Configured limit input could not be verified; aborting before OP.\n");
+        ecx_close(&ctx);
+        exit(EXIT_FAILURE);
+    }
     ecx_configdc(&ctx);
 
     /* DC sync0 只对支持 DC 的站激活: vendored ecx_dcsync0 不判 hasdc (ec_dc.c),

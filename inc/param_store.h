@@ -150,7 +150,7 @@ typedef struct {
      * 收尾强制 ∈ {0, 0x7} (半配置致命), 故对外语义 0=未配置 0x7=已配置。
      * 未配置方向 = UNCONFIGURED (诊断口径, 非确认无开关)。值域:
      *   slave 1..PS_ECAT_TOPO_MAX (运行期站不存在 → 诊断 UNKNOWN, 非配置错误)
-     *   input 1..6 = LimitInput_t (di1..di4/nl/pl)
+     *   input 1..6 = di1..di4/nl/pl; 7..22 = gl10_ch1..gl10_ch16
      *   level 1=高有效 0=低有效 (仅 DI 生效; NL/PL 功能位不反相) */
     int    limit_src_slave[AXIS_NUM][2];
     int    limit_src_input[AXIS_NUM][2];

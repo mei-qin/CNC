@@ -12,6 +12,7 @@
 #include "param_store.h"        /* P2 (2026-08-28): Config* 钩子 — 写入即存 + 审计 */
 #include "periph_ai.h"          /* P1.5-1: AI 通道 (G_AIx 数据源) */
 #include "plc_core.h"           /* P1.5-2: plc_core_force_var */
+#include "gl10_input.h"
 #include "limit_map.h"          /* Phase 1: 限位映射共用逻辑 */
 #include <stdio.h>
 #include <stdlib.h>
@@ -335,6 +336,7 @@ void SMC_Close(void)
     // 故调整为: 先请求 RT 优雅下电并等待其真正退出(dorun==0), 再 tear down 采集器。
 
     // 请求 RT 线程进入优雅下电状态机（抱闸闭合 + CiA402 降级）
+    gl10_invalidate();
     dorun = 2;
 
     // 阻塞等待 RT 线程完成下电状态机（最多 3 秒）
@@ -1488,14 +1490,14 @@ int SMC_InjectSimLimitInput(int slave_id, int valid, uint32_t word)
 }
 
 // Phase 1 (2026-11-23): 限位映射诊断查询 — 逐 轴×方向 走共用映射逻辑。
-// 样本来源: sim 从站 (站号 1..PS_ECAT_TOPO_MAX 逐个 lookup; 站不存在 →
-// valid=0 条目)。非 sim 模式 g_sim_axis 未初始化 → 样本恒无效 → 已配置
-// 方向 = UNKNOWN (真实 PDO 采样属后续阶段, 见交付验证边界)。
-// @Thread-Safety: runtime 配置表 init 后只读; 无 RT 参与。
+// 伺服来源取 sim 0x60FD；GL10 来源取实机 RT 输入快照。两种输入独立校验。
+// @Thread-Safety: 配置表初始化后只读；GL10 输入字与时间戳成对原子发布。
 int SMC_QueryLimitDiag(SmcLimitDiagEntry_t *out_entries)
 {
     if (!out_entries) return -1;
 
+    LimitSample_t gl_inputs[PS_ECAT_TOPO_MAX] = {0};
+    if (!g_sim_mode) gl10_snapshot(gl_inputs, PS_ECAT_TOPO_MAX);
     LimitSample_t samples[PS_ECAT_TOPO_MAX];
     int n_slaves = 0;
     for (int sid = 1; sid <= PS_ECAT_TOPO_MAX; sid++) {
@@ -1518,7 +1520,9 @@ int SMC_QueryLimitDiag(SmcLimitDiagEntry_t *out_entries)
     for (int i = 0; i < AXIS_NUM; i++) {
         for (int d = 0; d < 2; d++) {
             LimitDiag_t dg;
-            if (limit_map_eval(cfg, samples, n_slaves, i, d, &dg) != 0)
+            int gl = limit_is_gl10(cfg[i][d].input);
+            if (limit_map_eval(cfg, gl ? gl_inputs : samples,
+                               gl ? PS_ECAT_TOPO_MAX : n_slaves, i, d, &dg) != 0)
                 continue;   /* 非法表项不可能经档案路径出现; 防御留零 */
             SmcLimitDiagEntry_t *e = &out_entries[i * 2 + d];
             e->axis_letter = (uint8_t)g_axis[i].axis_name[0];

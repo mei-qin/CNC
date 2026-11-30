@@ -950,7 +950,7 @@ typedef struct { int32_t ret_code; } SmcInjectSimLimitInputRes;
 
 /* 0x008C Req pack(1) 下 = 4B (pad); Res = 8 + 12×AXIS_NUM*2 = 128B
  * result: 0=未配置 1=未知 2=未触发 3=触发 (LimitResult_t)
- * input : 0=未配置, 1..6 = LimitInput_t (di1..di4/nl/pl)
+ * input : 0=未配置, 1..6 = di1..di4/nl/pl, 7..22 = gl10_ch1..gl10_ch16 (raw_word low 16 bits)
  * flags : bit0 = sample_valid (证据回显: 来源站样本有效标志) */
 typedef struct { uint32_t reserved; } SmcQueryLimitDiagReq;
 typedef struct {

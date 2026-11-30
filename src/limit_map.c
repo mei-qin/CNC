@@ -14,6 +14,7 @@ static LimitSrcCfg_t g_limit_rt[AXIS_NUM][2];
 
 uint32_t limit_map_bit(LimitInput_t in)
 {
+    if (limit_is_gl10(in)) return 1u << (in - LMIN_GL10_CH1);
     switch (in) {
     case LMIN_NL:  return 1u << 0;   /* bit0  负限位功能位 */
     case LMIN_PL:  return 1u << 1;   /* bit1  正限位功能位 */
@@ -32,7 +33,7 @@ int limit_map_eval(const LimitSrcCfg_t cfg[AXIS_NUM][2], const LimitSample_t *sa
         return -1;
 
     const LimitSrcCfg_t *c = &cfg[axis][dir];
-    if (c->configured && (c->input < LMIN_DI1 || c->input > LMIN_PL))
+    if (c->configured && !limit_map_bit((LimitInput_t)c->input))
         return -1;   /* 档案解析层已挡; 直调调用者的表构造 bug */
 
     LimitDiag_t d;

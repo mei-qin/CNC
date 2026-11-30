@@ -42,7 +42,13 @@ typedef enum {
     LMIN_DI4,       /* 0x60FD bit19 */
     LMIN_NL,        /* 0x60FD bit0  (功能位, 不反相) */
     LMIN_PL,        /* 0x60FD bit1  (功能位, 不反相) */
+    LMIN_GL10_CH1 = 7,
+    LMIN_GL10_CH16 = LMIN_GL10_CH1 + 15,
 } LimitInput_t;
+static inline int limit_is_gl10(int input)
+{
+    return input >= LMIN_GL10_CH1 && input <= LMIN_GL10_CH16;
+}
 
 /* ---- 诊断结果四态 ---- */
 typedef enum {
@@ -54,7 +60,7 @@ typedef enum {
 
 /* ---- 单从站样本 (word 与 valid 必须作为同一样本成对消费, 见 sim_drive 打包原子) ---- */
 typedef struct {
-    uint32_t word;    /* 完整 32 位 0x60FD 输入字 (解码后) */
+    uint32_t word;    /* 所选来源输入字：伺服 0x60FD 或 GL10 的 16 路输入 */
     int      valid;   /* 0 = 本周期样本无效/缺失 → 结果未知, word 仅作证据回显 */
 } LimitSample_t;
 
