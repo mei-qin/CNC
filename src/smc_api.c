@@ -1251,8 +1251,10 @@ int SMC_ClearAlarm(void) {
     uint32_t lt  = atomic_load_explicit(&g_servo_latched_mask, memory_order_acquire);
     int alarm = (atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) != 0);
     int bus   = (atomic_load_explicit(&g_servo_bus_fault, memory_order_acquire) != 0);
+    /* GL10 限位输入: 上次总线恢复后核对未通过时仍处于失效, 再次复位即重试 */
+    int gl10_pending = (!g_sim_mode) && gl10_invalidated();
 
-    if (!alarm && !bus && (lt & cfg) == 0) {
+    if (!alarm && !bus && (lt & cfg) == 0 && !gl10_pending) {
         printf("[SMC_API] ClearAlarm: 无报警、无锁存轴, 无需复位\n");
         return 0;
     }
@@ -1264,6 +1266,13 @@ int SMC_ClearAlarm(void) {
             return -3;
         }
     }
+
+    if (!g_sim_mode && gl10_invalidated()) {
+        if (gl10_revalidate(&ctx) < 0)
+            printf("[SMC_API] GL10 输入重新核对未通过, 限位诊断保持未知\n");
+    }
+    /* A diagnostics-only retry must not submit drive reset requests. */
+    if (!alarm && !bus && (lt & cfg) == 0) return 0;
 
     int n_reset = 0;
     for (int i = 0; i < AXIS_NUM; i++) {

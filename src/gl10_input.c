@@ -16,13 +16,14 @@ typedef struct {
     int station;
     const uint8_t *inputs;
     unsigned first_bit;
+    unsigned input_pdo;
 } Gl10View;
 
-// @Thread-Safety: immutable views published before process data starts.
-// RT publishes timestamp and DI word together. Zero means unavailable.
+// @Thread-Safety: startup owns views; recovery and RT only read them.
+// An invalidation supersedes any in-flight validation or RT publication.
 static Gl10View views[PS_ECAT_TOPO_MAX];
 static atomic_int view_count;
-static atomic_int invalidated;
+static _Atomic unsigned long long bus_epoch, verified_epoch, sample_epoch;
 static _Atomic unsigned long long samples[PS_ECAT_TOPO_MAX];
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "GL10 RT samples require lock-free 64-bit stores");
 
@@ -80,7 +81,7 @@ static int resolve_view(ecx_contextt *bus, int sid, Gl10View *view)
     int slot = locate_module(bus, sid);
     if (slot < 1) return -1;
     ec_slavet *slave = &bus->slavelist[sid];
-    unsigned assign_count, offset = 0, matches = 0, first = 0;
+    unsigned assign_count, offset = 0, matches = 0, first = 0, input_pdo = 0;
     unsigned byte_pdo = 0x1a00 + (slot - 1) * 16;
     unsigned object = 0x6000 + (slot - 1) * 0x100;
     if (upload(bus, sid, 0x1c13, 0, 1, &assign_count)) return -1;
@@ -95,6 +96,7 @@ static int resolve_view(ecx_contextt *bus, int sid, Gl10View *view)
         if (target) {
             if (++matches != 1 || count != (by_byte ? 2u : 16u)) return -1;
             first = offset;
+            input_pdo = pdo;
         }
         for (unsigned e = 1; e <= count; ++e) {
             unsigned entry;
@@ -115,7 +117,7 @@ static int resolve_view(ecx_contextt *bus, int sid, Gl10View *view)
         fprintf(stderr, "[GL10] station=%d SM3 layout unavailable or inconsistent\n", sid);
         return -1;
     }
-    *view = (Gl10View){sid, slave->inputs, slave->Istartbit + first};
+    *view = (Gl10View){sid, slave->inputs, slave->Istartbit + first, input_pdo};
     printf("[GL10] station=%d slot=%d verified SM3 first_bit=%u input_bits=%u\n",
            sid, slot, first, offset);
     return 0;
@@ -140,6 +142,7 @@ int gl10_prepare_configured(ecx_contextt *bus)
     unsigned char seen[PS_ECAT_TOPO_MAX + 1] = {0};
     int count = 0;
     gl10_invalidate();
+    uint64_t epoch = atomic_load_explicit(&bus_epoch, memory_order_acquire);
     for (int i = 0; i < PS_ECAT_TOPO_MAX; ++i)
         atomic_store_explicit(&samples[i], 0, memory_order_relaxed);
     for (int axis = 0; axis < AXIS_NUM; ++axis) {
@@ -155,14 +158,76 @@ int gl10_prepare_configured(ecx_contextt *bus)
         }
     }
     atomic_store_explicit(&view_count, count, memory_order_release);
-    atomic_store_explicit(&invalidated, 0, memory_order_release);
+    atomic_store_explicit(&verified_epoch, epoch, memory_order_release);
     return 0;
 }
 
 // @Thread-Safety: a reconfigured bus needs fresh commissioning before samples are trusted.
 void gl10_invalidate(void)
 {
-    atomic_store_explicit(&invalidated, 1, memory_order_release);
+    atomic_fetch_add_explicit(&bus_epoch, 1, memory_order_acq_rel);
+}
+
+int gl10_invalidated(void)
+{
+    return atomic_load_explicit(&view_count, memory_order_acquire) > 0 &&
+           atomic_load_explicit(&verified_epoch, memory_order_acquire) !=
+           atomic_load_explicit(&bus_epoch, memory_order_acquire);
+}
+
+// @Context: Non-RealTime Background Thread (after bus recovery or on a diagnostic retry)
+// @Safe: SDO uploads, nanosleep and printf are allowed; no RT loop involvement.
+// Every master-side bus fault invalidates the samples. Recovery re-checks each
+// configured station and resumes publishing only if all of them still present the
+// original input mapping. A coupler that just returned to OP may not have its
+// mailbox ready yet, so the check is retried.
+static int revalidate_stations(ecx_contextt *bus)
+{
+    int count = atomic_load_explicit(&view_count, memory_order_acquire);
+    uint64_t epoch = atomic_load_explicit(&bus_epoch, memory_order_acquire);
+    if (!count || atomic_load_explicit(&verified_epoch, memory_order_acquire) == epoch) return 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        int ok = 1;
+        for (int i = 0; i < count && ok; ++i) {
+            Gl10View fresh;
+            int sid = views[i].station;
+            unsigned vendor, product, revision;
+            /* SOEM caches SII identity at discovery. Read the online device as well. */
+            if (sid < 1 || sid > bus->slavecount ||
+                upload(bus, sid, 0x1018, 1, 4, &vendor) ||
+                upload(bus, sid, 0x1018, 2, 4, &product) ||
+                upload(bus, sid, 0x1018, 3, 4, &revision) ||
+                vendor != GL10_VENDOR || product != GL10_PRODUCT || revision != GL10_REV ||
+                resolve_view(bus, sid, &fresh)) {
+                ok = 0;
+            } else if (fresh.inputs != views[i].inputs || fresh.first_bit != views[i].first_bit ||
+                       fresh.input_pdo != views[i].input_pdo) {
+                fprintf(stderr, "[GL10] station=%d SM3 layout changed after bus recovery (first_bit %u -> %u)\n",
+                        sid, views[i].first_bit, fresh.first_bit);
+                ok = 0;
+            }
+        }
+        if (atomic_load_explicit(&bus_epoch, memory_order_acquire) != epoch) return -1;
+        if (ok) {
+            atomic_store_explicit(&verified_epoch, epoch, memory_order_release);
+            return 0;
+        }
+        struct timespec ts = {0, 20 * 1000000};
+        if (attempt < 2) nanosleep(&ts, NULL);
+    }
+    fprintf(stderr, "[GL10] re-check after bus recovery failed; inputs stay UNKNOWN\n");
+    return -1;
+}
+
+// @Context: Non-RealTime Background Thread
+// @Thread-Safety: serialize GL10 mailbox checks across concurrent reset callers.
+int gl10_revalidate(ecx_contextt *bus)
+{
+    static atomic_flag checking = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set_explicit(&checking, memory_order_acquire)) return -1;
+    int rc = revalidate_stations(bus);
+    atomic_flag_clear_explicit(&checking, memory_order_release);
+    return rc;
 }
 
 // @Context: 1ms Hard-RT Thread (EtherCAT)
@@ -170,11 +235,14 @@ void gl10_invalidate(void)
 void gl10_publish_cycle(int valid, uint64_t ms)
 {
     int count = atomic_load_explicit(&view_count, memory_order_acquire);
-    if (!count || atomic_load_explicit(&invalidated, memory_order_relaxed)) return;
+    if (!count) return;
+    uint64_t epoch = atomic_load_explicit(&bus_epoch, memory_order_acquire);
+    if (atomic_load_explicit(&verified_epoch, memory_order_acquire) != epoch) return;
     for (int i = 0; i < count; ++i) {
         uint64_t stamp = valid ? (ms << 16) | word_at(&views[i]) : 0;
         atomic_store_explicit(&samples[views[i].station-1], stamp, memory_order_release);
     }
+    atomic_store_explicit(&sample_epoch, epoch, memory_order_release);
 }
 
 // @Context: Non-RealTime Background Thread
@@ -184,11 +252,12 @@ void gl10_snapshot(LimitSample_t *out, int count)
     /* Read time after the samples so a sample on the next millisecond boundary
      * is not intermittently classified as a future sample. */
     uint64_t values[PS_ECAT_TOPO_MAX];
+    uint64_t epoch = atomic_load_explicit(&sample_epoch, memory_order_acquire);
     for (int i = 0; i < count && i < PS_ECAT_TOPO_MAX; ++i)
         values[i] = atomic_load_explicit(&samples[i], memory_order_acquire);
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
-        atomic_load_explicit(&invalidated, memory_order_acquire)) {
+        epoch != atomic_load_explicit(&bus_epoch, memory_order_acquire)) {
         for (int i = 0; i < count && i < PS_ECAT_TOPO_MAX; ++i) out[i] = (LimitSample_t){0};
         return;
     }
