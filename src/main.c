@@ -146,7 +146,13 @@ int main(int argc, char *argv[])
     // 用户接激光硬件时通过 SMC_ConfigLaserIO/DOBits/DIBits/AOChannels/Range 显式启用
     // ==========================================
     laser_ctrl_init();
-    SMC_ConfigLaserIO(0, 0, 0);  // [临时] sim 模式下启用激光字段输出
+    /* 与 rpc_server 的 kernel_init_hw 对齐: 只在 sim 下配 0 (启用激光状态字段输出)。
+     * 实机绝不能配 0 —— slave_id 的"未配置"是 -1, 0 会被当成从站 0, 而 SOEM 里
+     * slavelist[0].outputs/inputs 指向整组 IOmap 基址 = 站1(C 轴) 的控制字/状态字:
+     *   - laser_rt_flush_pdos 每周期把 do_val 写进 C 轴控制字 (清 0 → 掉使能)
+     *   - laser_rt_safety_gate 把 C 轴状态字当互锁 DI (ready/switch-on 位被误判成
+     *     门开/软急停/激光 ALM) → 每周期 laser_emergency_kill + g_sys_alarm_state=1 */
+    if (g_sim_mode) SMC_ConfigLaserIO(0, 0, 0);
 
     // ==========================================
     // 1.5 宏变量环境初始化（#500-#999 永久区清零，避免上电随机值）
@@ -244,9 +250,10 @@ int main(int argc, char *argv[])
         printf("  3. 相对点动 (智能量纲 JOG 面板)\n");
         printf("  4. 加工图纸 (运行 G 代码文件)\n");
         printf("  5. 刹车测试 (运行中途触发 Feedhold 暂停)\n");
+        printf("  6. 全轴回零 (Z→X→Y→B→C, method 35 软件法)\n");
         printf("  0. 关机退出\n");
         printf("----------------------------------------------\n");
-        printf("请输入操作编号 (0-5): ");
+        printf("请输入操作编号 (0-6): ");
 
         if (scanf("%d", &choice) != 1) {
             while(getchar() != '\n');
@@ -339,6 +346,57 @@ int main(int argc, char *argv[])
                     wait_and_print_status();
                 }
                 break;
+
+            case 6:
+            {
+                /* cnc_test 不加载 machine_profile.ini, 回零参数就地按 param_store
+                 * 编译期默认值配置 (method 35 = 走回当前 WCS 零点, 不依赖 home switch)。
+                 * 配置时机: parser 空闲期允许 (本菜单态必然满足)。 */
+                static const char order[] = "ZXYBC";
+                static const double homing_speed = 10.0;   /* mm/s, 与档案默认一致 */
+                int cfg_ok = 1;
+                for (const char *p = order; *p; ++p) {
+                    if (SMC_ConfigHoming(*p, 35, homing_speed, 0.0, 1, 30000) != 0) {
+                        printf("[错误] 轴 %c 回零参数配置失败 (method 35 要求轴已配置)\n", *p);
+                        cfg_ok = 0;
+                    }
+                }
+                /* 双驱 Y 锚定前预对中 (与 hw 档案一致: ppu × 0.05mm = 500 pulse) */
+                if (SMC_ConfigGantryAlign('Y', 500, 3000) != 0)
+                    printf("[提示] Y 预对中未配置 (单驱/参数非法), 继续\n");
+                if (!cfg_ok || SMC_ConfigHomingAllEx(order, 0) != 0) {
+                    printf("[错误] 回零顺序配置失败, 已中止\n");
+                    break;
+                }
+
+                printf("\n[执行] 全轴串行回零 %s (method 35, 速度 %.1f mm/s)...\n",
+                       order, homing_speed);
+                int rc = SMC_HomeAll();
+                if (rc != 0) {
+                    printf("[错误] 回零提交被拒绝 (ret=%d): 检查报警/急停/其他子状态机占用\n", rc);
+                    break;
+                }
+
+                /* 等状态机收敛: 100ms 轮询, 上限 5 分钟 (5 轴 × 30s 超时) */
+                for (int t = 0; t < 3000; ++t) {
+                    int st = -1, cur_axis = -1;
+                    double pct = 0.0;
+                    if (SMC_GetHomingState(&st, &cur_axis, &pct) != 0) {
+                        printf("[错误] 回零状态查询失败\n");
+                        break;
+                    }
+                    if (t % 10 == 0) {
+                        print_status_line();
+                        printf("    回零 state=%d 当前轴=%d 进度=%.0f%%\n",
+                               st, cur_axis, pct * 100.0);
+                    }
+                    if (st == 3) { printf("\n[成功] 全轴回零完成 (DONE)\n"); break; }
+                    if (st == 4) { printf("\n[报警] 回零失败 (FAULT), 需人工介入后 Reset\n"); break; }
+                    if (st == 0 && t > 0) { printf("\n[提示] 回零回到 IDLE (可能被取消)\n"); break; }
+                    usleep(100000);
+                }
+                break;
+            }
 
             case 0:
                 printf("\n[退出] 收到关机指令，准备断开伺服动力...\n");
