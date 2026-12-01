@@ -17,6 +17,8 @@ typedef struct {
     const uint8_t *inputs;
     unsigned first_bit;
     unsigned input_pdo;
+    unsigned object;      /* 输入对象基址 0x6000 + (slot-1)*0x100, SDO 交叉校验用 */
+    int byte_layout;      /* 1 = 0x1A00 两字节布局, 0 = 0x1A04 位布局 */
 } Gl10View;
 
 // @Thread-Safety: startup owns views; recovery and RT only read them.
@@ -82,6 +84,7 @@ static int resolve_view(ecx_contextt *bus, int sid, Gl10View *view)
     if (slot < 1) return -1;
     ec_slavet *slave = &bus->slavelist[sid];
     unsigned assign_count, offset = 0, matches = 0, first = 0, input_pdo = 0;
+    int byte_layout = 0;
     unsigned byte_pdo = 0x1a00 + (slot - 1) * 16;
     unsigned object = 0x6000 + (slot - 1) * 0x100;
     if (upload(bus, sid, 0x1c13, 0, 1, &assign_count)) return -1;
@@ -97,16 +100,21 @@ static int resolve_view(ecx_contextt *bus, int sid, Gl10View *view)
             if (++matches != 1 || count != (by_byte ? 2u : 16u)) return -1;
             first = offset;
             input_pdo = pdo;
+            byte_layout = by_byte;
         }
         for (unsigned e = 1; e <= count; ++e) {
             unsigned entry;
             if (upload(bus, sid, pdo, e, 4, &entry)) return -1;
             unsigned width = entry & 255;
             if (!width || offset + width > slave->Ibits) return -1;
-            if (target && ((entry >> 16) != object + by_byte ||
+            /* 两种合法布局都挂在同一组对象上: 字节布局 0x1A00 = 0x6000:01..02
+             * (各 8 bit), 位布局 0x1A04 = 0x6000:01..16 (各 1 bit)。索引恒为
+             * object, 只有 subindex(e) 与位宽随布局变化。 */
+            if (target && ((entry >> 16) != object ||
                 ((entry >> 8) & 255) != e || width != (by_byte ? 8u : 1u))) {
-                fprintf(stderr, "[GL10] station=%d unexpected %04X:%02X=%08X\n",
-                        sid, pdo, e, entry);
+                fprintf(stderr,
+                        "[GL10] station=%d unexpected %04X:%02X=%08X (expect %04X:%02X/%u bit)\n",
+                        sid, pdo, e, entry, object, e, by_byte ? 8u : 1u);
                 return -1;
             }
             offset += width;
@@ -117,7 +125,8 @@ static int resolve_view(ecx_contextt *bus, int sid, Gl10View *view)
         fprintf(stderr, "[GL10] station=%d SM3 layout unavailable or inconsistent\n", sid);
         return -1;
     }
-    *view = (Gl10View){sid, slave->inputs, slave->Istartbit + first, input_pdo};
+    *view = (Gl10View){sid, slave->inputs, slave->Istartbit + first, input_pdo,
+                      object, byte_layout};
     printf("[GL10] station=%d slot=%d verified SM3 first_bit=%u input_bits=%u\n",
            sid, slot, first, offset);
     return 0;
@@ -329,14 +338,32 @@ int gl10_probe(const char *ifname)
     if (group->inputs != view.inputs || group->Ibytes != bus.slavelist[sid].Ibytes ||
         !group->Ibytes || group->Ibytes > EC_MAXLRWDATA ||
         group->inputsWKC != 1) goto done;
+    /* 输入映像的刷新时机: 生产路径 (ecat_core) 只在 OP 下把 GL10 样本标为有效
+     * (gl10_publish_cycle 的 valid 依赖 inOP)。实测该耦合器停在 SAFE_OP 时
+     * FMMU 命中 (WKC=1) 但 SM3 恒 0, 模块输入不刷新 —— 升 OP 后才拿到真实电平。
+     * 安全性: 只有本从站与 group 都没有输出过程数据 (Obytes=0) 才升 OP,
+     * 无输出 = 升 OP 不会驱动任何现场负载; 否则保持 SAFE_OP。 */
+    if (!group->Obytes && !bus.slavelist[sid].Obytes) {
+        ecx_FPWRw(&bus.port, bus.slavelist[sid].configadr, ECT_REG_ALCTL,
+                  htoes(EC_STATE_OPERATIONAL), EC_TIMEOUTRET3);
+        if (ecx_statecheck(&bus, sid, EC_STATE_OPERATIONAL, EC_TIMEOUTSTATE) == EC_STATE_OPERATIONAL &&
+            bus.slavelist[sid].state == EC_STATE_OPERATIONAL) {
+            printf("[GL10] station=%d no output PDO -> OP: module inputs refreshed\n", sid);
+        } else {
+            fprintf(stderr, "[GL10] station=%d OP request rejected, inputs may stay 0\n", sid);
+        }
+    } else {
+        printf("[GL10] station=%d has output PDO -> stay SAFE_OP (inputs may read 0)\n", sid);
+    }
     unsigned previous = 0;
     for (int i = 0; i < 1200; ++i) {
-        /* LRD is input-only. No process-output datagram or servo controlword. */
-        if (ecx_statecheck(&bus, sid, EC_STATE_SAFE_OP, EC_TIMEOUTRET) != EC_STATE_SAFE_OP ||
-            bus.slavelist[sid].state != EC_STATE_SAFE_OP ||
+        /* LRD is input-only. No process-output datagram or servo controlword.
+         * 状态下限放宽到 SAFE_OP: 升 OP 后 st == EC_STATE_OP 也算正常。 */
+        int st = ecx_statecheck(&bus, sid, EC_STATE_SAFE_OP, EC_TIMEOUTRET);
+        if (st < EC_STATE_SAFE_OP || bus.slavelist[sid].state < EC_STATE_SAFE_OP ||
             ecx_LRD(&bus.port, group->logstartaddr + group->Obytes, group->Ibytes,
                     group->inputs, EC_TIMEOUTRET) != 1) {
-            fprintf(stderr, "[GL10] UNKNOWN: SAFE-OP or input frame lost\n");
+            fprintf(stderr, "[GL10] UNKNOWN: state below SAFE-OP or input frame lost\n");
             goto done;
         }
         unsigned word = word_at(&view);
@@ -347,6 +374,14 @@ int gl10_probe(const char *ifname)
             for (int ch = 0; ch < 16; ++ch)
                 if (i && ((word ^ previous) & (1u << ch)))
                     printf(" CH%d=%u", ch+1, (word >> ch)&1u);
+            /* 字节布局可再用 SDO 读同一对象交叉校验: PDO 与 SDO 一致 → 读路径无误,
+             * 两者同时为 0 → 现场侧/模块未刷新。 */
+            if (view.byte_layout) {
+                unsigned b0 = 0, b1 = 0;
+                if (!upload(&bus, sid, view.object, 1, 1, &b0) &&
+                    !upload(&bus, sid, view.object, 2, 1, &b1))
+                    printf(" sdo=%02X/%02X", b0, b1);
+            }
             show_bindings(sid, word);
             puts("");
             fflush(stdout);
