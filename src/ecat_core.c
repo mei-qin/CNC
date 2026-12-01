@@ -2638,6 +2638,25 @@ OSAL_THREAD_FUNC ecat_thread_chk(void *arg)
  * verify_idx = 0: 回读同一对象; 非 0: 回读指定对象 (如 0x60C2 类成对参数无需, 0x6060→0x6061
  * 在 axis_sdo_config_mode 内单独处理)。任一步失败打印"站号 + 角色 + 对象 + 期望/实际"。
  * @return 0 = 写入成功且回读一致, -1 = 失败 (调用方拒绝进 OP) */
+/* 统一的校验失败报告: 返回 1 = 失败 (用 bitwise-or 聚合, 不能用 -1 —
+ *  -1 一旦并入 sdo_fail, 之后 "sdo_fail != slave_fail0" 恒为假,
+ *  会把后续站点的失败误报成"校验通过")。 */
+static int ecat_sdo_verify_fail(uint16_t slave, uint16_t idx, uint8_t sub,
+                                const void *val, const uint8_t *buf, int sz,
+                                int wkc_w, int wkc_r, const char *what)
+{
+    unsigned exp = 0, got = 0;
+    for (int k = 0; k < sz && k < 4; k++) {
+        exp |= (unsigned)((const uint8_t *)val)[k] << (8 * k);
+        got |= (unsigned)buf[k] << (8 * k);
+    }
+    printf("[ECAT错误] 站 %d (%s) 对象 0x%04X:%u %s失败: "
+           "write wkc=%d read wkc=%d, 期望=0x%X 实际=0x%X — 拒绝进 OP\n",
+           slave, ecat_slave_role_name(slave), idx, (unsigned)sub, what,
+           wkc_w, wkc_r, exp, got);
+    return 1;
+}
+
 static int ecat_sdo_write_verify(uint16_t slave, uint16_t idx, uint8_t sub,
                                  const void *val, int sz)
 {
@@ -2646,16 +2665,30 @@ static int ecat_sdo_write_verify(uint16_t slave, uint16_t idx, uint8_t sub,
     int wkc_w = ecx_SDOwrite(&ctx, slave, idx, sub, FALSE, sz, val, EC_TIMEOUTRXM);
     int wkc_r = (wkc_w > 0) ? ecx_SDOread(&ctx, slave, idx, sub, FALSE, &vsz, buf, EC_TIMEOUTRXM) : 0;
     if (wkc_w > 0 && wkc_r > 0 && vsz == sz && memcmp(buf, val, (size_t)sz) == 0) return 0;
+    return ecat_sdo_verify_fail(slave, idx, sub, val, buf, sz, wkc_w, wkc_r, "写入/回读校验");
+}
 
-    unsigned exp = 0, got = 0;
-    for (int k = 0; k < sz && k < 4; k++) {
-        exp |= (unsigned)((const uint8_t *)val)[k] << (8 * k);
-        got |= (unsigned)buf[k] << (8 * k);
-    }
-    printf("[ECAT错误] 站 %d (%s) 对象 0x%04X:%u 写入/回读校验失败: "
-           "write wkc=%d read wkc=%d, 期望=0x%X 实际=0x%X — 拒绝进 OP\n",
-           slave, ecat_slave_role_name(slave), idx, (unsigned)sub, wkc_w, wkc_r, exp, got);
-    return -1;
+/* 只写不校验: 条目在 count=0 窗口内按 CoE 语义"不存在", 立即回读会 SDO abort
+ * (write wkc=1 / read wkc=0), 校验统一由 ecat_sdo_read_verify 在成链后执行。 */
+static int ecat_sdo_write_only(uint16_t slave, uint16_t idx, uint8_t sub,
+                               const void *val, int sz)
+{
+    int wkc_w = ecx_SDOwrite(&ctx, slave, idx, sub, FALSE, sz, val, EC_TIMEOUTRXM);
+    if (wkc_w > 0) return 0;
+    printf("[ECAT错误] 站 %d (%s) 对象 0x%04X:%u 写入失败 (wkc=%d) — 拒绝进 OP\n",
+           slave, ecat_slave_role_name(slave), idx, (unsigned)sub, wkc_w);
+    return 1;
+}
+
+/* 只读校验: 用于条目写入之后 (此时 count 已恢复, 子索引才可访问) */
+static int ecat_sdo_read_verify(uint16_t slave, uint16_t idx, uint8_t sub,
+                                const void *val, int sz)
+{
+    uint8_t buf[4] = {0, 0, 0, 0};
+    int vsz = sz;
+    int wkc_r = ecx_SDOread(&ctx, slave, idx, sub, FALSE, &vsz, buf, EC_TIMEOUTRXM);
+    if (wkc_r > 0 && vsz == sz && memcmp(buf, val, (size_t)sz) == 0) return 0;
+    return ecat_sdo_verify_fail(slave, idx, sub, val, buf, sz, 0, wkc_r, "回读校验");
 }
 
 /************************ ECAT主站启动封装 ************************/
@@ -2709,7 +2742,12 @@ void ecat_bringup(char *ifname)
 
             /* 每步写入后回读校验 (2026-11-27): 此前全部不看返回值。映射错误 = 读到错位的
              * 状态字/位置, 属安全问题; SAFE_OP 检查只能给出"进不了 SAFE_OP", 这里给出
-             * "哪一站哪个对象失败"。 */
+             * "哪一站哪个对象失败"。
+             *
+             * 时序修正 (2026-12-01): ASDA-B3-E 的 CoE 语义下, 0x1A00:00 / 0x1C13:00
+             * 置 0 后条目 0x1A00:01..03 与 0x1C13:01 视为"不存在", 写入仍成功但立即
+             * 回读会被 SDO abort (write wkc=1 / read wkc=0, 实际=0x0)。
+             * 故条目在 count=0 窗口内只写不读, 成链后用 ecat_sdo_read_verify 统一校验。 */
             // 禁用 TxPDO 分配
             uint8_t zero=0;
             sdo_fail |= ecat_sdo_write_verify(slave,0x1C13,0x00,&zero,1);
@@ -2721,9 +2759,9 @@ void ecat_bringup(char *ifname)
             uint32_t map_sw   =0x60410010;
             uint32_t map_pos  =0x60640020;
             uint32_t map_ferr =0x60F40020;
-            sdo_fail |= ecat_sdo_write_verify(slave,0x1A00,0x01,&map_sw,4);
-            sdo_fail |= ecat_sdo_write_verify(slave,0x1A00,0x02,&map_pos,4);
-            sdo_fail |= ecat_sdo_write_verify(slave,0x1A00,0x03,&map_ferr,4);
+            sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x01,&map_sw,4);
+            sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x02,&map_pos,4);
+            sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x03,&map_ferr,4);
 
             // 设置映射条目数
             uint8_t map_cnt=3;
@@ -2731,11 +2769,17 @@ void ecat_bringup(char *ifname)
 
             // 绑定到 TxPDO 分配
             uint16_t pdo_idx=0x1A00;
-            sdo_fail |= ecat_sdo_write_verify(slave,0x1C13,0x01,&pdo_idx,2);
+            sdo_fail |= ecat_sdo_write_only(slave,0x1C13,0x01,&pdo_idx,2);
 
             // 启用 TxPDO 分配
             uint8_t one=1;
             sdo_fail |= ecat_sdo_write_verify(slave,0x1C13,0x00,&one,1);
+
+            // 成链后条目才可访问: 统一回读校验映射内容与分配绑定
+            sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x01,&map_sw,4);
+            sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x02,&map_pos,4);
+            sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x03,&map_ferr,4);
+            sdo_fail |= ecat_sdo_read_verify(slave,0x1C13,0x01,&pdo_idx,2);
 
             printf("[PDO] 从站%d TxPDO: 0x6041+0x6064+0x60F4 (%s)\n", slave,
                    (sdo_fail != slave_fail0) ? "校验失败" : "校验通过");
