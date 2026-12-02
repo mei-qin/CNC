@@ -109,6 +109,9 @@ int sim_engine_init(const char *output_path, int use_binary)
         fprintf(g_sim_logger.fp, ",safe_lift_state,safe_lift_z_cmd");
         // P0-1 Homing + JOG: 状态机 4 列
         fprintf(g_sim_logger.fp, ",homing_state,homing_axis_idx,jog_active,jog_axis_idx");
+        // MPG 手轮 (2026-12-02): 追目标规划器 4 列
+        fprintf(g_sim_logger.fp,
+                ",mpg_active,mpg_axis_idx,mpg_target_err_mm,mpg_vel_mm_s");
         // v2 (2026-07-20): home_offset 常量化 CSV 暴露 10 列
         //   5 轴 home_offset_dump (安装时常量, T1 验证首周期后不变)
         //   5 轴 homing_shift_dump (homing 后变量, T2 验证变化量 = cur_pulse - home_offset)
@@ -243,6 +246,10 @@ void *sim_flush_thread_func(void *arg)
                     fprintf(L->fp, ",%d,%d,%d,%d",
                             r->homing_state, r->homing_axis_idx,
                             r->jog_active, r->jog_axis_idx);
+                    // MPG 手轮 (2026-12-02): 追目标规划器 4 列
+                    fprintf(L->fp, ",%d,%d,%.9f,%.3f",
+                            r->mpg_active, r->mpg_axis_idx,
+                            r->mpg_target_err_mm, r->mpg_vel_mm_s);
                     // v2 (2026-07-20): home_offset 常量化 10 列
                     // AXIS_NUM=5 顺序: X(0), Y(1), Z(2), B(3), C(4)
                     fprintf(L->fp, ",%d,%d,%d,%d,%d",

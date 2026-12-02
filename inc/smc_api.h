@@ -633,6 +633,34 @@ int SMC_JogStop(char axis_letter);
 double SMC_JogGetPos(char axis_letter);
 
 
+// =======================================================
+// MPG 手轮 (2026-12-02): 虚拟手轮注入 / 配置 / 状态
+// =======================================================
+// 架构: 非实时发布 counts → g_mpg_shared (inc/mpg.h seqlock) → RT 1ms
+// rt_mpg_step 消费 Δcounts → 追目标规划器 → current_cmd_pos → CSP PDO。
+// 虚拟手轮 (0x008F) 实机也开放, 闸门与 JOG_START 完全相同。
+// 语义 (LinuxCNC 同源):
+//   - counts 每轴独立累计, 切轴不清零 → 切轴永远不产生脏 Δ
+//   - RT 基线每周期无条件更新 → 闸门拒绝期转动 = 计数被吞, 无积压
+
+// 注入计数增量 (虚拟手轮; USB 手轮 M2 复用同一发布路径)
+//   delta: 本拍增量 (可为负, 与 scale_mm 相乘得目标位移)
+//   scale_mm: 每计数位移 (>0); <=0 沿用当前值
+//   enable: 1=发布并软使能 0=仅发布 enabled=0 (RT 受控减速停)
+// 返回: 0=ok, -1=轴未配置/参数非法, -3=闸门拒绝 (homing/safelift/程序/JOG;
+//       伺服未就绪走 smc_reject_servo 事件 0x0046)
+int SMC_MpgInject(char axis_letter, int32_t delta, double scale_mm, int enable);
+
+// 手轮配置 (vel_mode / accel_fraction / 软使能), 写 g_interpolator.mpg_accel_frac
+// + 发布共享快照 + param_store_notify_mpg 持久化
+// 返回: 0=ok, -1=参数越界 (vel_mode∉{0,1} 或 accel_fraction∉[0.05,1.0])
+int SMC_MpgConfigure(int vel_mode, double accel_fraction, int enable);
+
+// 手轮状态查询: 共享快照 (互斥读) + RT 规划器 best-effort
+// 返回: 0=ok, -1=out 为 NULL
+int SMC_MpgStatus(SmcMpgStatusRes *out);
+
+
 #ifdef __cplusplus
 }
 #endif

@@ -4,6 +4,8 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <stdatomic.h>
+#include "param_store.h"
+#include "overtravel.h"
 #include "global_def.h"
 #include "axis_ctrl.h"
 #include "kinematics.h"
@@ -223,6 +225,7 @@ int main(int argc, char *argv[])
     // ==========================================
     // 6. 启动 EtherCAT 内核
     // ==========================================
+    if (param_store_load() || param_store_apply_limits()) return 1;
     if (SMC_InitAndStart(argv[1]) != 0) {
         return -1;
     }
@@ -251,9 +254,14 @@ int main(int argc, char *argv[])
         printf("  4. 加工图纸 (运行 G 代码文件)\n");
         printf("  5. 刹车测试 (运行中途触发 Feedhold 暂停)\n");
         printf("  6. 全轴回零 (Z→X→Y→B→C, method 35 软件法)\n");
+        if (g_sim_mode && overtravel_enabled()) {
+            printf("  7. 输入模拟 GL10 的站号、有效标记和输入字\n");
+            printf("  8. 确认越程报警 / 请求复位\n");
+            printf("  9. 单次反向退限\n");
+        }
         printf("  0. 关机退出\n");
         printf("----------------------------------------------\n");
-        printf("请输入操作编号 (0-6): ");
+        printf("请输入操作编号: ");
 
         if (scanf("%d", &choice) != 1) {
             while(getchar() != '\n');
@@ -262,6 +270,34 @@ int main(int argc, char *argv[])
 
         switch (choice)
         {
+            case 7: {
+                if (!g_sim_mode || !overtravel_enabled()) break;
+                int sid, valid;
+                unsigned word;
+                printf("模拟 GL10 从站号、有效标记(0/1)、十六进制输入字: ");
+                if (scanf("%d %d %x", &sid, &valid, &word) == 3 &&
+                    (valid == 0 || valid == 1) && word <= 0xffffu)
+                    printf("输入结果 %d\n", overtravel_sim_input(sid, valid, word));
+                break;
+            }
+            case 8:
+                if (g_sim_mode && overtravel_enabled())
+                    printf("复位受理结果 %d\n", SMC_ClearAlarm());
+                break;
+            case 9: {
+                if (!g_sim_mode || !overtravel_locked()) break;
+                char axis;
+                int direction;
+                double speed;
+                printf("机械轴、退限方向(-1/1)、速度(轴单位/s): ");
+                if (scanf(" %c %d %lf", &axis, &direction, &speed) == 3 &&
+                    (direction == -1 || direction == 1)) {
+                    int idx = toupper((unsigned char)axis) - 'A';
+                    idx = idx >= 0 && idx < 26 ? g_axis_map[idx] : -1;
+                    if (idx >= 0) printf("退限受理结果 %d\n", overtravel_retreat(idx, direction, speed));
+                }
+                break;
+            }
             case 1:
                 printf("\n[执行] 正在全轴联动回归 G54 原点...\n");
                 SMC_GoZero(SMC_AXIS_ALL, 1500.0);

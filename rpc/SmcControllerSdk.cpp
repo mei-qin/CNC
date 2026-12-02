@@ -952,6 +952,40 @@ bool SmcController::JogStop(char axis_letter, int &out_ret_code)
     return invokeIntRet(SMC_CMD_JOG_STOP, out_ret_code, &req, sizeof(req));
 }
 
+/* MPG 手轮 (2026-12-02): 虚拟注入 / 配置 / 状态 */
+bool SmcController::MpgInject(char axis_letter, int32_t delta, double scale_mm,
+                              int enable, int &out_ret_code)
+{
+    SmcMpgInjectReq req;
+    std::memset(&req, 0, sizeof(req));
+    req.axis_letter = (uint8_t)axis_letter;
+    req.enable      = (uint8_t)(enable ? 1 : 0);
+    req.delta       = delta;
+    req.scale_mm    = scale_mm;
+    return invokeIntRet(SMC_CMD_MPG_INJECT, out_ret_code, &req, sizeof(req));
+}
+
+bool SmcController::MpgConfigure(int vel_mode, double accel_fraction, int enable,
+                                 int &out_ret_code)
+{
+    SmcMpgConfigReq req;
+    std::memset(&req, 0, sizeof(req));
+    req.vel_mode        = (uint8_t)(vel_mode ? 1 : 0);
+    req.enable          = (uint8_t)(enable ? 1 : 0);
+    req.accel_fraction  = accel_fraction;
+    return invokeIntRet(SMC_CMD_MPG_CONFIG, out_ret_code, &req, sizeof(req));
+}
+
+bool SmcController::MpgStatus(SmcMpgStatusRes &out)
+{
+    int32_t err_code = 0;
+    uint32_t payload_len = 0;
+    std::memset(&out, 0, sizeof(out));
+    if (!sendRequest(SMC_CMD_MPG_STATUS, nullptr, 0)) return false;
+    if (!recvResponse(err_code, &out, sizeof(out), payload_len)) return false;
+    return err_code == SMC_OK && payload_len >= sizeof(out);
+}
+
 /* P0-A (2026-07-21): 软急停一站式触发
  * message 处理: std::string → char[64] 定长, 截断保护 + null 终结 */
 bool SmcController::EmergencyStop(int reason_code, int &out_ret_code,

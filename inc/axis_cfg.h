@@ -464,6 +464,27 @@ typedef struct{
     double  jog_step_mm;               // 预计算每 cycle 步长 = speed × direction / 1000
     double  jog_cur_step_mm;           // 斜坡当前步长 (JogStart 清 0, RT 每 cycle 按 max_acc 爬向 jog_step_mm)
 
+    // ---- MPG 手轮: RT 协同字段 (追目标规划器, 与 JOG/SafeLift/Homing 同模式) ----
+    // 设计: 借鉴 LinuxCNC simple_tp — 设备层只给累计计数, RT 取 Δcounts 累加到
+    //   mpg_target, 规划器追目标. 无 sqrt: 周期速度用整数 n (单位 dv=a_eff*1ms),
+    //   离散三档制动律 (减速/保持/加速, 见 ecat_core.c rt_mpg_step), 精确落点无反向.
+    // 闸门触发 → 受控减速停: target := 制动点 n(n-1)/2*dstep (剩余行程丢弃).
+    // 吞计数: mpg_old_counts 每周期无条件更新 (LinuxCNC control.c:1062-1066 同源).
+    // @Thread-Safety: mpg_accel_frac 由非 RT (SMC_MpgConfigure) 写, RT 读 —
+    //   double 对齐天然原子; 其余字段 RT 单写者, 非 RT 读仅作互斥提示 (best-effort).
+    int      mpg_active;               // RT: 规划器活动 (有速度或未达目标) 1/0
+    int      mpg_axis_idx;             // RT: 规划器当前驱动轴 (-1=空闲)
+    int      mpg_vel_n;                // RT: 周期速度, 单位 dv (带符号整数)
+    double   mpg_target;               // RT: 规划目标 (机械绝对 mm)
+    int32_t  mpg_old_counts[AXIS_NUM]; // RT: 各轴计数基线 (吞计数规则)
+    int8_t   mpg_axis_sel;             // RT: 已处理的轴选字母 (0=无)
+    uint8_t  mpg_enabled_prev;         // RT: 上周期设备使能 (上升沿检测)
+    uint8_t  mpg_gate_latched;         // RT: 减速停事件 0x0048 去抖
+    uint8_t  mpg_clamp_latched;        // RT: 软限位钳位事件 0x0049 去抖
+    uint8_t  mpg_dev_state;            // RT: 最近读到的设备状态 (0/1/2, snapshot 用)
+    uint32_t mpg_epoch_seen;           // RT: 已处理的设备 epoch
+    double   mpg_accel_frac;           // 加速度比例 (a_eff = max_acc × frac, [0.05,1.0], 默认 0.5)
+
     // ---- P2-A: 实时倍率 + 模式标志 (RT 单写者字段) ----
     // 设计原因: CNC 操作面板必备 Feed/Rapid/Spindle 倍率旋钮 + 单段/空运行开关.
     //          完全复用现有 time_scale 机制 (feedhold envelope 测试充分).

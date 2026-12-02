@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include <errno.h>
 #include <pthread.h>
 #include <fcntl.h>
@@ -150,6 +151,13 @@ static void ps_default_profile(MachineProfile_t *p)
 
     /* EtherCAT 期望拓扑: 默认空表 = 不校验 (兼容现状, 实机配端子后填) */
     p->ecat_topo_count = 0;
+
+    /* MPG 手轮 (2026-12-02): 虚拟注入默认使能, USB 驱动默认关 (M2 到货再开) */
+    p->mpg_enable = 1;
+    p->mpg_vel_mode = 0;
+    p->mpg_accel_fraction = 0.5;
+    p->mpg_scale_default_mm = 0.01;
+    p->mpg_usb_enable = 0;
 }
 
 /* =====================================================================
@@ -305,6 +313,20 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
         if      (strcmp(key, "order") == 0)        strncpy(p->homing_order, val, sizeof(p->homing_order) - 1);
         else if (strcmp(key, "auto_on_init") == 0) p->auto_on_init = (int)strtol(val, NULL, 10);
         else { printf("[param_store] 行 %d: 未知 [homing] key '%s' (忽略)\n", lineno, key); }
+        return 0;
+    }
+    if (strcmp(section, "mpg") == 0) {
+        /* MPG 手轮 (2026-12-02): 参数越界按安全方向钳制 (运动参数, 非安全链) */
+        if      (strcmp(key, "enable") == 0)          p->mpg_enable = (int)strtol(val, NULL, 10);
+        else if (strcmp(key, "vel_mode") == 0)        p->mpg_vel_mode = (int)strtol(val, NULL, 10);
+        else if (strcmp(key, "accel_fraction") == 0)  p->mpg_accel_fraction = strtod(val, NULL);
+        else if (strcmp(key, "scale_default_mm") == 0) p->mpg_scale_default_mm = strtod(val, NULL);
+        else if (strcmp(key, "usb_enable") == 0)      p->mpg_usb_enable = (int)strtol(val, NULL, 10);
+        else { printf("[param_store] 行 %d: 未知 [mpg] key '%s' (忽略)\n", lineno, key); }
+        if (p->mpg_accel_fraction < 0.05) p->mpg_accel_fraction = 0.05;
+        else if (p->mpg_accel_fraction > 1.0) p->mpg_accel_fraction = 1.0;
+        if (!(p->mpg_scale_default_mm > 0.0)) p->mpg_scale_default_mm = 0.01;
+        if (p->mpg_vel_mode != 0) p->mpg_vel_mode = 1;
         return 0;
     }
     if (strcmp(section, "laser_interlock") == 0) {
@@ -471,6 +493,17 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
             printf("[param_store] 行 %d: 非法 [limit_src] key '%s' (方向须 pos/neg)\n",
                    lineno, key);
             return -1;
+        }
+        if (strcmp(rest, "stop_distance") == 0) {
+            char *end;
+            errno = 0;
+            double budget = strtod(val, &end);
+            if (errno || end == val || *end || !isfinite(budget) || budget <= 0) {
+                printf("[param_store] line %d: invalid %s='%s'\n", lineno, key, val);
+                return -1;
+            }
+            p->limit_stop_distance[axis][dir] = budget;
+            return 0;
         }
         if (strcmp(rest, "slave") == 0) {
             long v;
@@ -648,6 +681,11 @@ static int ps_parse_file(MachineProfile_t *p, FILE *fp)
     for (int i = 0; i < p->axis_count && i < AXIS_NUM; i++) {
         for (int d = 0; d < 2; d++) {
             int m = p->limit_src_cfg[i][d];
+            if (p->limit_stop_distance[i][d] && (m != 7 || !limit_is_gl10(p->limit_src_input[i][d]))) {
+                printf("[param_store] stop_distance requires a complete GL10 source for %s %s\n",
+                       p->axis_order[i], d ? "negative" : "positive");
+                return -1;
+            }
             if (m != 0 && m != 0x7) {
                 printf("[param_store] [limit_src] %s_%s 配置不完整 (缺 %s%s%s), 拒绝加载\n",
                        p->axis_order[i], d == 0 ? "pos" : "neg",
@@ -794,6 +832,9 @@ static int ps_save_locked(const MachineProfile_t *p)
                 { "", "di1", "di2", "di3", "di4", "nl", "pl" };
             fprintf(fp, "%s_%s_slave=%d\n", p->axis_order[i], d == 0 ? "pos" : "neg",
                     p->limit_src_slave[i][d]);
+            if (p->limit_stop_distance[i][d] > 0)
+                fprintf(fp, "%s_%s_stop_distance=%.17g\n", p->axis_order[i], d ? "neg" : "pos",
+                        p->limit_stop_distance[i][d]);
             int input = p->limit_src_input[i][d];
             char channel[16];
             const char *name;
@@ -809,6 +850,14 @@ static int ps_save_locked(const MachineProfile_t *p)
                     p->limit_src_level[i][d] ? "high" : "low");
         }
     }
+
+    /* MPG 手轮 (2026-12-02) */
+    fprintf(fp, "\n[mpg]\n");
+    fprintf(fp, "enable=%d\n",           p->mpg_enable);
+    fprintf(fp, "vel_mode=%d\n",         p->mpg_vel_mode);
+    fprintf(fp, "accel_fraction=%.6f\n", p->mpg_accel_fraction);
+    fprintf(fp, "scale_default_mm=%.6f\n", p->mpg_scale_default_mm);
+    fprintf(fp, "usb_enable=%d\n",       p->mpg_usb_enable);
     fprintf(fp, "\n");
 
     if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
@@ -905,6 +954,25 @@ const MachineProfile_t *param_store_get(void)
     if (!g_profile.loaded) ps_default_profile(&g_profile);   /* 未 load 的防御快照 */
     pthread_mutex_unlock(&g_ps_mutex);
     return &g_profile;
+}
+
+// @Context: Non-RealTime Background Thread, after mechanical axes have been configured.
+int param_store_apply_limits(void)
+{
+    const MachineProfile_t *p = param_store_get();
+    LimitSrcCfg_t table[AXIS_NUM][2] = {0};
+    for (int i = 0; i < p->axis_count && i < AXIS_NUM; ++i) {
+        for (int d = 0; d < 2; ++d) {
+            if (!p->limit_src_cfg[i][d]) continue;
+            int a = 0;
+            while (a < AXIS_NUM && strcmp(g_axis[a].axis_name, p->axis_order[i]) != 0) ++a;
+            if (a == AXIS_NUM) return -1;
+            table[a][d] = (LimitSrcCfg_t){p->limit_src_slave[i][d], p->limit_src_input[i][d],
+                        p->limit_src_level[i][d], 1, p->limit_stop_distance[i][d]};
+        }
+    }
+    limit_map_set_runtime(&table);
+    return 0;
 }
 
 int param_store_check(void)
@@ -1265,4 +1333,29 @@ void param_store_notify_homing_all(const char *order, int auto_on_init)
     snprintf(msg, sizeof(msg), "homing_order: %s -> %s (auto=%d)",
              old_order, order, auto_on_init);
     EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE, auto_on_init, msg);
+}
+
+/* MPG 手轮 (2026-12-02): SMC_MpgConfigure 钩子 — 写入即存 + 审计 */
+void param_store_notify_mpg(int vel_mode, double accel_fraction)
+{
+    if (vel_mode != 0 && vel_mode != 1) vel_mode = 1;
+    if (accel_fraction < 0.05) accel_fraction = 0.05;
+    else if (accel_fraction > 1.0) accel_fraction = 1.0;
+
+    pthread_mutex_lock(&g_ps_mutex);
+    if (!g_profile.loaded) { pthread_mutex_unlock(&g_ps_mutex); return; }
+    if (g_profile.mpg_vel_mode == vel_mode
+        && g_profile.mpg_accel_fraction == accel_fraction) {
+        pthread_mutex_unlock(&g_ps_mutex);
+        return;
+    }
+    g_profile.mpg_vel_mode = vel_mode;
+    g_profile.mpg_accel_fraction = accel_fraction;
+    ps_commit_change();
+    pthread_mutex_unlock(&g_ps_mutex);
+
+    char msg[SMC_EVENT_MSG_LEN];
+    snprintf(msg, sizeof(msg), "mpg: vel_mode=%d accel_fraction=%.2f",
+             vel_mode, accel_fraction);
+    EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE, vel_mode, msg);
 }

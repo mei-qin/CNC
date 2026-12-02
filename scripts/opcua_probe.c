@@ -1152,6 +1152,111 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* ==================== §13 MPG 手轮面 (2026-12-02) ====================
+     * CNC.Mpg 6 只读变量 + Inject/Config 2 方法。
+     * probe 环境: sim 全栈就绪 (伺服使能, 无 homing/parser 活动) →
+     * Inject 闸门应放行, +10 count x 0.01mm = +0.1mm 精确增量。 */
+    {
+        printf("\n--- §13 MPG nodes & methods ---\n");
+        char axis_buf[8];
+        int rok = read_string(client, "CNC.Mpg.ActiveAxis", axis_buf, sizeof(axis_buf));
+        snprintf(buf, sizeof(buf), "read=%d axis=%s", rok, axis_buf);
+        check(rok == 0, "Mpg.ActiveAxis String readable", buf);
+
+        UA_Boolean bv = false;
+        rok = read_bool(client, "CNC.Mpg.Enabled", &bv);
+        snprintf(buf, sizeof(buf), "read=%d enabled=%d", rok, (int)bv);
+        check(rok == 0, "Mpg.Enabled Boolean readable", buf);
+
+        rok = read_bool(client, "CNC.Mpg.VelMode", &bv);
+        snprintf(buf, sizeof(buf), "read=%d velmode=%d", rok, (int)bv);
+        check(rok == 0, "Mpg.VelMode Boolean readable", buf);
+
+        int32_t vi = -99;
+        read_int(client, "CNC.Mpg.DeviceState", &vi);
+        snprintf(buf, sizeof(buf), "state=%d", vi);
+        check(vi >= 0 && vi <= 2, "Mpg.DeviceState in {0,1,2}", buf);
+
+        double dv = -1.0;
+        read_double(client, "CNC.Mpg.Scale", &dv);
+        snprintf(buf, sizeof(buf), "scale=%.4f", dv);
+        check(dv > 0.0, "Mpg.Scale > 0", buf);
+
+        rok = read_bool(client, "CNC.Mpg.Moving", &bv);
+        snprintf(buf, sizeof(buf), "read=%d moving=%d", rok, (int)bv);
+        check(rok == 0, "Mpg.Moving Boolean readable", buf);
+
+        /* 13-7. Config(velMode=false, frac=0.5, enable=true) → true */
+        {
+            UA_Variant in[3];
+            UA_Boolean vm = false;
+            UA_Double fr = 0.5;
+            UA_Boolean en = true;
+            UA_Variant_setScalarCopy(&in[0], &vm, &UA_TYPES[UA_TYPES_BOOLEAN]);
+            UA_Variant_setScalarCopy(&in[1], &fr, &UA_TYPES[UA_TYPES_DOUBLE]);
+            UA_Variant_setScalarCopy(&in[2], &en, &UA_TYPES[UA_TYPES_BOOLEAN]);
+            int cok = -1;
+            {
+                UA_NodeId o = UA_NODEID_STRING(1, (char *)"CNC.Mpg");
+                UA_NodeId m = UA_NODEID_STRING(1, (char *)"CNC.Mpg.Config");
+                size_t out_sz = 0;
+                UA_Variant *out = NULL;
+                UA_StatusCode sc = UA_Client_call(client, o, m, 3, in, &out_sz, &out);
+                cok = -1;
+                if (sc == UA_STATUSCODE_GOOD && out_sz > 0 &&
+                    UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BOOLEAN]))
+                    cok = (*(UA_Boolean *)out[0].data) != 0;
+                if (out) UA_Array_delete(out, out_sz, &UA_TYPES[UA_TYPES_VARIANT]);
+            }
+            UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]); UA_Variant_clear(&in[2]);
+            snprintf(buf, sizeof(buf), "ok=%d", cok);
+            check(cok == 1, "Call CNC.Mpg.Config -> true", buf);
+        }
+
+        /* 13-8. Inject(X, +10, 0.01, true) → true 且 X 精确 +0.1mm, DeviceState→1 */
+        {
+            double x0 = -1e9;
+            read_double(client, "CNC.Axis.X.ActualPosition", &x0);
+
+            UA_Variant in[4];
+            UA_String axis = UA_STRING((char *)"X");
+            UA_Int32 delta = 10;
+            UA_Double scale = 0.01;
+            UA_Boolean en = true;
+            UA_Variant_setScalarCopy(&in[0], &axis, &UA_TYPES[UA_TYPES_STRING]);
+            UA_Variant_setScalarCopy(&in[1], &delta, &UA_TYPES[UA_TYPES_INT32]);
+            UA_Variant_setScalarCopy(&in[2], &scale, &UA_TYPES[UA_TYPES_DOUBLE]);
+            UA_Variant_setScalarCopy(&in[3], &en, &UA_TYPES[UA_TYPES_BOOLEAN]);
+            UA_NodeId o = UA_NODEID_STRING(1, (char *)"CNC.Mpg");
+            UA_NodeId m = UA_NODEID_STRING(1, (char *)"CNC.Mpg.Inject");
+            size_t out_sz = 0;
+            UA_Variant *out = NULL;
+            UA_StatusCode sc = UA_Client_call(client, o, m, 4, in, &out_sz, &out);
+            UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
+            UA_Variant_clear(&in[2]); UA_Variant_clear(&in[3]);
+            int iok = -1;
+            if (sc == UA_STATUSCODE_GOOD && out_sz > 0 &&
+                UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BOOLEAN]))
+                iok = (*(UA_Boolean *)out[0].data) != 0;
+            if (out) UA_Array_delete(out, out_sz, &UA_TYPES[UA_TYPES_VARIANT]);
+
+            /* 等追目标规划器收敛: 0.1mm 行程 @ a_eff=100mm/s^2 远小于 2s */
+            const double target = x0 + 0.1;
+            double x1 = -1e9;
+            for (int i = 0; i < 100; i++) {
+                usleep(20000);
+                read_double(client, "CNC.Axis.X.ActualPosition", &x1);
+                if (fabs(x1 - target) < 0.01) break;
+            }
+            int32_t dev = -1;
+            read_int(client, "CNC.Mpg.DeviceState", &dev);
+            snprintf(buf, sizeof(buf), "ret=%d x1=%.4f target=%.4f dev=%d",
+                     iok, x1, target, dev);
+            check(iok == 1 && fabs(x1 - target) < 0.05 && dev == 1,
+                  "Mpg.Inject(X +0.1mm) exact + DeviceState=1", buf);
+        }
+    }
+
     UA_Client_disconnect(client);
     UA_Client_delete(client);
 

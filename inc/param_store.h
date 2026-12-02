@@ -155,7 +155,14 @@ typedef struct {
     int    limit_src_slave[AXIS_NUM][2];
     int    limit_src_input[AXIS_NUM][2];
     int    limit_src_level[AXIS_NUM][2];
+    double limit_stop_distance[AXIS_NUM][2];
     int    limit_src_cfg[AXIS_NUM][2];
+    /* MPG 手轮 (立即级, 2026-12-02): [mpg] 段 */
+    int    mpg_enable;            /* 软使能初值 (1=上电即允许手轮) */
+    int    mpg_vel_mode;          /* 0 位置模式 1 速度模式 */
+    double mpg_accel_fraction;    /* [0.05,1.0] × max_acc, 默认 0.5 */
+    double mpg_scale_default_mm;  /* 默认每计数位移 mm/count */
+    int    mpg_usb_enable;        /* M2: USB 物理手轮 hidraw 驱动使能 */
 } MachineProfile_t;
 
 /* =====================================================================
@@ -170,6 +177,7 @@ typedef struct {
  *         (修复轮 P1-2: 防编译期默认静默上实机)。
  * 幂等: 重复调用重新加载。 */
 int param_store_load(void);
+int param_store_apply_limits(void);
 
 /* @Context: Non-RealTime (kernel_init_hw apply 循环)
  * @return 档案只读引用 (load 之前返回编译期默认) */
@@ -213,6 +221,9 @@ void param_store_notify_kinematics(double tool, double px, double py, double pz)
 void param_store_notify_safelift(double safe_z, double speed, int auto_on);
 void param_store_notify_homing(char axis_letter, int method, int timeout, int dir);
 void param_store_notify_homing_all(const char *order, int auto_on_init);
+
+/* MPG 手轮 (2026-12-02): SMC_MpgConfigure 钩子 — vel_mode/accel_fraction 写入即存 */
+void param_store_notify_mpg(int vel_mode, double accel_fraction);
 
 /* 档案文件路径 (env SMC_MACHINE_PROFILE → ./machine_profile.ini); 测试/诊断用 */
 const char *param_store_path(void);

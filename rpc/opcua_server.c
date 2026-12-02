@@ -155,6 +155,13 @@ typedef enum {
     OV_AXIS_STATUS_WORD,     /* 每轴 UInt16: 主驱 CiA402 状态字原始值 */
     OV_AXIS_DRIVE_ALARM,     /* 每轴 Int32: 驱动器故障码 (0x603F), 诊断线程缓存 */
     OV_SAFETY_SERVO_OK,      /* Boolean: 全部已配置轴 Operation enabled 且总线无故障 */
+    /* ---- MPG 手轮 (2026-12-02): CNC.Mpg 状态面 (SMC_MpgStatus 同源) ---- */
+    OV_MPG_ACTIVE_AXIS,      /* String: 0=无轴选, 否则轴字母 */
+    OV_MPG_ENABLED,          /* Boolean: 软使能 */
+    OV_MPG_VEL_MODE,         /* Boolean: 0 位置模式 1 速度模式 */
+    OV_MPG_DEVICE_STATE,     /* Int32: 0 无 1 虚拟 2 USB */
+    OV_MPG_SCALE,            /* Double: 每计数位移 mm/count */
+    OV_MPG_MOVING,           /* Boolean: RT 追目标规划器活动 */
     OV_KIND_COUNT
 } OpcVarKind;
 
@@ -195,7 +202,10 @@ typedef enum {
     /* ---- P1.5-2 (2026-09-15): CNC.PLC.ForceVar/ForceClear (调机工具,
     *      运行时语义 — 刻意不入写保护白名单外的 config 语义, 见 cb 闸门) ---- */
     OM_PLC_FORCEVAR,
-    OM_PLC_FORCECLEAR
+    OM_PLC_FORCECLEAR,
+    /* ---- MPG 手轮 (2026-12-02): CNC.Mpg 方法 (Boolean out, 运行时语义) ---- */
+    OM_MPG_INJECT,
+    OM_MPG_CONFIG
 } OpcMethodKind;
 
 /* P3: 配置写保护 (server 级开关, 仿 Fanuc PWE 参数写使能)。
@@ -699,6 +709,49 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
         break;
     }
 
+    /* ---- MPG 手轮 (2026-12-02): 面板状态面。
+     * active_axis/moving/device_state 读快照 v6 (RT 同源);
+     * enabled/vel_mode/scale 读 SMC_MpgStatus (共享快照, snapshot 未含)。 ---- */
+    case OV_MPG_ACTIVE_AXIS: {
+        /* 快照 v6 的 mpg_axis = 轴字母 ('A'..'Z') 或 0=无轴选 */
+        char buf[2] = { '-', '\0' };
+        if (snap.mpg_axis >= 'A' && snap.mpg_axis <= 'Z') buf[0] = (char)snap.mpg_axis;
+        UA_String s = UA_STRING(buf);
+        sc = UA_Variant_setScalarCopy(&value->value, &s, &UA_TYPES[UA_TYPES_STRING]);
+        break;
+    }
+    case OV_MPG_ENABLED: {
+        SmcMpgStatusRes st; memset(&st, 0, sizeof(st));
+        SMC_MpgStatus(&st);
+        UA_Boolean v = (UA_Boolean)(st.enabled != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_MPG_VEL_MODE: {
+        SmcMpgStatusRes st; memset(&st, 0, sizeof(st));
+        SMC_MpgStatus(&st);
+        UA_Boolean v = (UA_Boolean)(st.vel_mode != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_MPG_DEVICE_STATE: {
+        /* 0=无设备 1=虚拟注入 2=USB 手轮 */
+        UA_Int32 v = (UA_Int32)snap.mpg_device_state;
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        break;
+    }
+    case OV_MPG_SCALE: {
+        SmcMpgStatusRes st; memset(&st, 0, sizeof(st));
+        SMC_MpgStatus(&st);
+        sc = UA_Variant_setScalarCopy(&value->value, &st.scale_mm, &UA_TYPES[UA_TYPES_DOUBLE]);
+        break;
+    }
+    case OV_MPG_MOVING: {
+        UA_Boolean v = (UA_Boolean)(snap.mpg_moving != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+
     case OV_HOME_STATE: {
         /* 与 SMC_GetHomingState 同源: 0=IDLE 1=PENDING 2=RUNNING 3=DONE 4=FAULT
          * (Machine.Status 派生 HOMING 态亦用此状态) */
@@ -1122,6 +1175,47 @@ opcua_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
          * 语义对等。连续两次增量: plan_cursor 已推进, 距离正确累加。 */
         SMC_MoveRelative(axis_letter, jog_distance * (double)jog_dir, jog_speed);
         ok = true;
+        break;
+    }
+
+    /* ==================== MPG 手轮 (2026-12-02) ==================== */
+    case OM_MPG_INJECT: {
+        /* in: String axis, Int32 delta(计数增量), Double scale(mm/count, <=0 沿用),
+         * Boolean enable。直调 SMC_MpgInject (与 RPC 0x008F 同源, 闸门内置)。
+         * 运动中注入被闸门拒绝 → 返回 false (不排队, 手轮语义 = 即时增量)。 */
+        if (inputSize != 4 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_STRING]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_INT32]) ||
+            !UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_DOUBLE]) ||
+            !UA_Variant_hasScalarType(&input[3], &UA_TYPES[UA_TYPES_BOOLEAN]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        {
+            char a = 0;
+            UA_String *s = (UA_String *)input[0].data;
+            if (s && s->length > 0 && s->data)
+                a = (char)toupper((unsigned char)((char *)s->data)[0]);
+            int32_t delta = *(UA_Int32 *)input[1].data;
+            double  scale = *(UA_Double *)input[2].data;
+            int     en    = *(UA_Boolean *)input[3].data ? 1 : 0;
+            ok = (SMC_MpgInject(a, delta, scale, en) == 0);
+        }
+        break;
+    }
+    case OM_MPG_CONFIG: {
+        /* in: Boolean velMode(0 位置 1 速度), Double accelFraction[0.05,1.0],
+         * Boolean enable。直调 SMC_MpgConfigure (写 RT + 持久化)。
+         * 刻意不入写保护白名单 — 与 Laser 同为运行时工艺语义。 */
+        if (inputSize != 3 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_BOOLEAN]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_DOUBLE]) ||
+            !UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_BOOLEAN]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        {
+            int    vm = *(UA_Boolean *)input[0].data ? 1 : 0;
+            double fr = *(UA_Double *)input[1].data;
+            int    en = *(UA_Boolean *)input[2].data ? 1 : 0;
+            ok = (SMC_MpgConfigure(vm, fr, en) == 0);
+        }
         break;
     }
 
@@ -1671,6 +1765,16 @@ static UA_Argument arg_in_double(const char *name, const char *desc)
     a.valueRank = -1;
     return a;
 }
+static UA_Argument arg_in_boolean(const char *name, const char *desc)
+{
+    UA_Argument a;
+    UA_Argument_init(&a);
+    a.name = UA_STRING((char *)name);
+    a.description = UA_LOCALIZEDTEXT("en-US", (char *)desc);
+    a.dataType = UA_TYPES[UA_TYPES_BOOLEAN].typeId;
+    a.valueRank = -1;
+    return a;
+}
 
 /* 对象节点注册 helper: nodeid_full 即完整 id (如 "CNC" / "CNC.Axis") */
 static UA_NodeId
@@ -2082,6 +2186,37 @@ static void build_address_space(UA_Server *s)
         };
         add_method(s, "Jog.MoveInc", ns_jog, "MoveInc", "incremental JOG move",
                    OM_JOG_MOVE_INC, in, 4);
+    }
+
+    /* ---- MPG 手轮 (2026-12-02): 状态面 6 变量 + 注入/配置 2 方法 ---- */
+    UA_NodeId ns_mpg = add_obj(s, "CNC.Mpg", ns_cnc,
+            UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), "Mpg");
+    add_var(s, "Mpg.ActiveAxis",   ns_mpg, "ActiveAxis",   &UA_TYPES[UA_TYPES_STRING].typeId,  OV_MPG_ACTIVE_AXIS,  -1, false, -1);
+    add_var(s, "Mpg.Enabled",      ns_mpg, "Enabled",      &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_MPG_ENABLED,      -1, false, -1);
+    add_var(s, "Mpg.VelMode",      ns_mpg, "VelMode",      &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_MPG_VEL_MODE,     -1, false, -1);
+    add_var(s, "Mpg.DeviceState",  ns_mpg, "DeviceState",  &UA_TYPES[UA_TYPES_INT32].typeId,   OV_MPG_DEVICE_STATE, -1, false, -1);
+    add_var(s, "Mpg.Scale",        ns_mpg, "Scale",        &UA_TYPES[UA_TYPES_DOUBLE].typeId,  OV_MPG_SCALE,        -1, false, -1);
+    add_var(s, "Mpg.Moving",       ns_mpg, "Moving",       &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_MPG_MOVING,       -1, false, -1);
+    {
+        /* Mpg.Inject: 即时增量注入, 与 RPC 0x008F 同源 (闸门拒绝时返回 false) */
+        UA_Argument in[4] = {
+            arg_in_string("axis",   "axis letter, e.g. \"X\""),
+            arg_in_int32("delta",   "count delta (signed, per-detent counts)"),
+            arg_in_double("scale",  "mm per count (<=0 keeps current)"),
+            arg_in_boolean("enable","1=inject 0=soft-disable"),
+        };
+        add_method(s, "Mpg.Inject", ns_mpg, "Inject", "MPG virtual injection",
+                   OM_MPG_INJECT, in, 4);
+    }
+    {
+        /* Mpg.Config: 速度模式 + 加速分数 + 软使能 (持久化到 [mpg]) */
+        UA_Argument in[3] = {
+            arg_in_boolean("velMode",       "0=position mode 1=velocity mode"),
+            arg_in_double("accelFraction",  "[0.05,1.0] x max_acc"),
+            arg_in_boolean("enable",        "1=enable 0=disable"),
+        };
+        add_method(s, "Mpg.Config", ns_mpg, "Config", "MPG planner configuration",
+                   OM_MPG_CONFIG, in, 3);
     }
 
     /* ---- 轴对象 (按 kernel_init 配置的拓扑动态创建) ---- */

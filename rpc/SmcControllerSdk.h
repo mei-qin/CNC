@@ -229,6 +229,26 @@ public:
     bool JogStop(char axis_letter, int &out_ret_code);  /* '*' 停所有 */
 
     /* =============================================================
+     * MPG 手轮 (2026-12-02): 虚拟注入 / 配置 / 状态
+     *
+     * counts 每轴独立累计 (LinuxCNC 式), 切轴不清零; RT 基线差分消费,
+     * 闸门拒绝期注入 = 计数被吞 (无积压)。虚拟注入实机也开放,
+     * 闸门与 JogStart 完全相同 (homing/safelift/程序/JOG 互斥 + 伺服就绪)。
+     *
+     * MpgInject:  delta 可为负; scale_mm<=0 沿用当前值; enable=0 仅发布
+     *             软使能关闭 (RT 受控减速停, 不做闸门检查)
+     * MpgConfigure: vel_mode 0=位置模式 1=速度模式 (限积压);
+     *             accel_fraction [0.05,1.0] × max_acc
+     * MpgStatus:  共享快照 + RT 规划器 best-effort (moving_axis/vel_n/target_pos)
+     * 返回: true=协议层成功 (业务结果在 out_ret_code)
+     * ============================================================= */
+    bool MpgInject(char axis_letter, int32_t delta, double scale_mm, int enable,
+                   int &out_ret_code);
+    bool MpgConfigure(int vel_mode, double accel_fraction, int enable,
+                      int &out_ret_code);
+    bool MpgStatus(SmcMpgStatusRes &out);
+
+    /* =============================================================
      * P0-A: 软急停 (Emergency Stop) — ISO 13850 软件层
      *
      * 一站式触发: 内核原子序列清队列 + 设 alarm + 关激光 + 抬刀 + 推事件.

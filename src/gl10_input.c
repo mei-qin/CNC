@@ -290,7 +290,7 @@ static void show_bindings(int sid, uint16_t word)
         for (int d = 0; d < 2; ++d) {
             if (!p->limit_src_cfg[i][d] || !limit_is_gl10(p->limit_src_input[i][d])) continue;
             cfg[i][d] = (LimitSrcCfg_t){p->limit_src_slave[i][d], p->limit_src_input[i][d],
-                                        p->limit_src_level[i][d], 1};
+                                        p->limit_src_level[i][d], 1, 0};
             LimitDiag_t diag;
             if (!limit_map_eval(cfg, input, PS_ECAT_TOPO_MAX, i, d, &diag))
                 printf(" %s%c=%s", p->axis_order[i], d ? '-' : '+',

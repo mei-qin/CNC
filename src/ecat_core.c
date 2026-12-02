@@ -1,3 +1,4 @@
+#include "overtravel.h"
 #include "ecat_core.h"
 #include "gl10_input.h"
 #include "global_def.h"
@@ -12,6 +13,7 @@
 #include "plc_core.h"      /* P1-3: plc_rt_is_running/heartbeat (看门狗数据源) */
 #include "laser_ctrl.h"    /* B1: laser_rt_coupling_update (cycle 末功率耦合) */
 #include "event_logger.h"   /* P1-b: EventLogger_Push (RT 安全, 无锁无 malloc) */
+#include "mpg.h"            /* MPG 手轮: 设备无关共享快照 (seqlock 单次尝试读) */
 #include "block_timing.h"   /* 论文1 S10: block 级计时插桩 (bt_rt_*) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -329,6 +331,258 @@ static void rt_jog_abort_on_alarm(void)
 }
 
 /* ====================================================================
+ * MPG 手轮 (2026-12-02): RT 追目标规划器
+ * 数据链: 非实时设备层 → MpgShared_t (inc/mpg.h, seqlock) → 本函数每 1ms
+ * 取 Δcounts → 基线无条件更新 (吞计数, LinuxCNC control.c:1062-1066 同源)
+ * → 闸门 → 累加规划目标 → 无 sqrt 整数周期速度三档律 → current_cmd_pos
+ * → CSP PDO (现有出口, 双驱轴 slave 组天然跟随)。
+ * 红线落地:
+ *   R1 RT 禁 MATH.H → 制动律用 n(n±1)/2·dstep 离散公式, 精确落点无反向;
+ *   R2 overtravel 速度包络 (步长 > max_speed·1ms 即 trip 0x0062) → 峰值
+ *      速度钳 0.98×max_speed;
+ *   R3 禁 static 继承位置 → 全部状态在 Interpolator_t (mpg_* 字段)。
+ * ==================================================================== */
+#define MPG_VEL_HEADROOM 0.98
+
+/* 前置声明: 定义在下方 CiA402 状态机辅助段 (本文件 static) */
+static int rt_servo_axis_ready(int j);
+
+/* 0x0048 ramp-stop 原因码 (事件 value 字段) */
+#define MPG_GATE_FEEDHOLD    1
+#define MPG_GATE_SERVO       2
+#define MPG_GATE_MODE        3
+#define MPG_GATE_DISABLED    4
+#define MPG_GATE_AXIS_SWITCH 5
+#define MPG_GATE_ALARM       6
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: NO BLOCKING, NO MATH.H, NO PRINTF, NO MALLOC.
+ * 立即丢弃规划器状态 (报警/越程路径, 位置控制权交 trip() 的制动/回退或报警
+ * 冻结), 不写位置、不同步 plan_cursor — 与 rt_jog_abort 同语义。 */
+static void rt_mpg_force_idle(void)
+{
+    if (!g_interpolator.mpg_active) return;
+    g_interpolator.mpg_active        = 0;
+    g_interpolator.mpg_axis_idx      = -1;
+    g_interpolator.mpg_vel_n         = 0;
+    g_interpolator.mpg_gate_latched  = 0;
+    g_interpolator.mpg_clamp_latched = 0;
+    g_interpolator.time_scale        = 1.0;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: NO BLOCKING, NO MATH.H, NO PRINTF, NO MALLOC.
+ *   仅整数/浮点四则 + 比较 + 常量串 EventLogger_Push (无锁 ring 写)。
+ * @Thread-Safety: MpgShared_t 经 mpg_shared_try_read 单次尝试读取 (失败只延迟
+ *   1 周期, 累计计数保证零丢失, 不自旋); mpg_* 状态字段 RT 单写者;
+ *   mpg_accel_frac 为非实时配置 (SMC_MpgConfigure 写, double 单字对齐读,
+ *   容忍瞬间撕裂 — 下周期自然收敛, 仅影响一拍的加速度取值)。
+ * 返回 1 = 本周期写入了指令位置 (调用方须置 ms_budget=0 冻结段消费)。 */
+static int rt_mpg_step(void)
+{
+    MpgShared_t s;
+    if (mpg_shared_try_read(&s) != 0) return 0;   /* 撕裂/发布中: 跳过本拍 */
+
+    Interpolator_t *I = &g_interpolator;
+    I->mpg_dev_state = s.device_state;
+
+    /* 1. 基线重置: epoch 变化 (设备连接/断开/重配) / 使能上升沿 / 轴选切换
+     *    → 基线对齐当前计数。断连重连的计数回绕、使能瞬间积压在此全轴吞掉
+     *    (LinuxCNC 同源语义)。
+     *    虚拟注入语义修正 (2026-12-02): 仅"纯轴选切换"(无 epoch/使能沿) 时,
+     *    新选中轴保留旧基线 — SMC_MpgInject 把轴选与 Δ 同拍原子发布, 若一并
+     *    重置会把本次合法 Δ 吞掉 (表现为首次注入/切轴永远丢一拍)。规划器忙于
+     *    他轴时该 Δ 仍被消费环拒绝且基线同拍过期 (与"减速期新轴计数丢弃"一致)。
+     *    epoch/使能沿优先级更高: 禁用期积压必须全吞 (S3 吞计数判据)。 */
+    {
+        int mpg_epo  = (s.epoch != I->mpg_epoch_seen);
+        int mpg_edge = (!I->mpg_enabled_prev && s.enabled);
+        int mpg_selc = (I->mpg_axis_sel != s.active_axis);
+        if (mpg_epo || mpg_edge || mpg_selc) {
+            int32_t keep_old = 0;
+            int     keep_j   = -1;
+            if (mpg_selc && !mpg_epo && !mpg_edge
+                && s.active_axis >= 'A' && s.active_axis <= 'Z') {
+                keep_j = g_axis_map[s.active_axis - 'A'];
+                if (keep_j >= 0) keep_old = I->mpg_old_counts[keep_j];
+                else keep_j = -1;
+            }
+            for (int a = 0; a < AXIS_NUM; ++a) I->mpg_old_counts[a] = s.counts[a];
+            if (keep_j >= 0) I->mpg_old_counts[keep_j] = keep_old;
+            I->mpg_epoch_seen = s.epoch;
+            I->mpg_axis_sel   = s.active_axis;
+        }
+    }
+    I->mpg_enabled_prev = s.enabled;
+
+    /* 2. 吞计数: 基线每周期无条件先更新 — 闸门拒绝期间转动手轮, 计数被吞,
+     *    无积压 (重新放行不会突然窜出补偿运动)。 */
+    int32_t d[AXIS_NUM];
+    for (int a = 0; a < AXIS_NUM; ++a) {
+        d[a] = s.counts[a] - I->mpg_old_counts[a];
+        I->mpg_old_counts[a] = s.counts[a];
+    }
+
+    int jn = (s.active_axis >= 'A' && s.active_axis <= 'Z')
+             ? g_axis_map[s.active_axis - 'A'] : -1;
+
+    /* 3. 闸门判定 (0=放行; 编号即 0x0048 事件 value) */
+    int gate = 0;
+    if (!s.enabled || jn < 0) gate = MPG_GATE_DISABLED;
+    else if (atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) != 0
+             || overtravel_locked()) gate = MPG_GATE_ALARM;
+    else if (atomic_load_explicit(&I->jog_active_req, memory_order_acquire) != 0)
+        gate = MPG_GATE_MODE;   /* JOG/MPG RT 级互斥 (两侧 RPC 检查存在 TOCTOU 缝隙) */
+    else if (!rt_servo_axis_ready(jn)) gate = MPG_GATE_SERVO;
+    else if ((I->homing_state != 0 && I->homing_state != 3)
+             || I->safe_lift_state != 0
+             || g_parser_ctrl.is_running) gate = MPG_GATE_MODE;
+    else if (I->pause_request || I->hold_state != HOLD_NORMAL) gate = MPG_GATE_FEEDHOLD;
+
+    /* 4. 报警/越程: 立即强停 (与 rt_jog_abort_on_alarm 同级语义), 本拍不写位置 */
+    if (gate == MPG_GATE_ALARM) { rt_mpg_force_idle(); return 0; }
+
+    /* 5. 加速度分数 (非实时配置, RT 侧钳制) */
+    double frac = I->mpg_accel_frac;
+    if (frac < 0.05) frac = 0.05;
+    else if (frac > 1.0) frac = 1.0;
+
+    /* 6. 新计数只进 "规划器空闲" 或 "同轴" — 切轴减速期新轴计数被吞, 防脏 Δ */
+    if (gate == 0 && jn >= 0 && d[jn] != 0
+        && (!I->mpg_active || I->mpg_axis_idx == jn)) {
+        if (!I->mpg_active) {
+            I->mpg_active        = 1;
+            I->mpg_axis_idx      = jn;
+            I->mpg_vel_n         = 0;
+            I->mpg_target        = g_axis[jn].current_cmd_pos;
+            I->mpg_gate_latched  = 0;
+            I->mpg_clamp_latched = 0;
+            EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, 0x0047, jn,
+                             "mpg start (axis index)");
+        }
+        I->mpg_target += (double)d[jn] * s.scale_mm;
+
+        double dv    = g_axis[jn].max_acc * frac * 0.001;  /* 每周期速度增量 */
+        double dstep = dv * 0.001;                          /* n=1 每周期位移 */
+        int    n_lim = (dv > 1e-12)
+                       ? (int)(g_axis[jn].max_speed * MPG_VEL_HEADROOM / dv) : 0;
+        if (n_lim < 1) n_lim = 1;
+
+        if (s.vel_mode) {
+            /* 速度模式: 目标领先指令位不超过离散制动距离 (多余计数丢弃, 限积压) */
+            double cmd  = g_axis[jn].current_cmd_pos;
+            double stop = 0.5 * (double)n_lim * ((double)n_lim + 1.0) * dstep;
+            if (I->mpg_target > cmd + stop)      I->mpg_target = cmd + stop;
+            else if (I->mpg_target < cmd - stop) I->mpg_target = cmd - stop;
+        }
+        if (g_axis[jn].enable_soft_limit) {
+            if (I->mpg_target > g_axis[jn].soft_limit_pos) {
+                I->mpg_target = g_axis[jn].soft_limit_pos;
+                if (!I->mpg_clamp_latched) {
+                    I->mpg_clamp_latched = 1;
+                    EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
+                                     "mpg target clamped at soft limit +");
+                }
+            } else if (I->mpg_target < g_axis[jn].soft_limit_neg) {
+                I->mpg_target = g_axis[jn].soft_limit_neg;
+                if (!I->mpg_clamp_latched) {
+                    I->mpg_clamp_latched = 1;
+                    EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
+                                     "mpg target clamped at soft limit -");
+                }
+            } else {
+                I->mpg_clamp_latched = 0;
+            }
+        }
+    }
+
+    if (!I->mpg_active) return 0;
+    int j = I->mpg_axis_idx;
+    if (j < 0 || j >= AXIS_NUM) { rt_mpg_force_idle(); return 0; }
+
+    /* 7. 轴切换: 老轴受控减速停 (dstep 用老轴 j 参数; 减速期新轴计数已吞) */
+    if (gate == 0 && jn >= 0 && jn != j) gate = MPG_GATE_AXIS_SWITCH;
+
+    double dv_j    = g_axis[j].max_acc * frac * 0.001;
+    double dstep_j = dv_j * 0.001;
+    if (!(dstep_j > 1e-15)) { rt_mpg_force_idle(); return 0; }  /* 除零防线 */
+    int    n_lim_j = (dv_j > 1e-12)
+                     ? (int)(g_axis[j].max_speed * MPG_VEL_HEADROOM / dv_j) : 0;
+    if (n_lim_j < 1) n_lim_j = 1;
+
+    int n  = I->mpg_vel_n;
+    int an = (n < 0) ? -n : n;
+
+    /* 8. 闸门 → 受控减速停: target := 制动点 (纯减速精确落点, 无反向) */
+    if (gate != 0) {
+        if (!I->mpg_gate_latched) {
+            I->mpg_gate_latched = 1;
+            EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0048, gate,
+                             "mpg ramp-stop (gate closed)");
+        }
+        double pos = g_axis[j].current_cmd_pos;
+        if (n == 0) {
+            I->mpg_target = pos;   /* 静止: 就地停 */
+        } else {
+            double d_decel = 0.5 * (double)an * ((double)an - 1.0) * dstep_j;
+            double err     = I->mpg_target - pos;
+            double aerr    = (err < 0.0) ? -err : err;
+            if (!((err > 0.0) == (n > 0) && aerr <= d_decel))
+                I->mpg_target = pos + ((n > 0) ? d_decel : -d_decel);
+            /* 原目标已在制动距离内 → 保留 (减速精确停到原目标, 更近) */
+        }
+    } else {
+        I->mpg_gate_latched = 0;
+    }
+
+    /* 9. 无 sqrt 追目标规划器 (decide-then-move 整数周期速度三档律):
+     *    减速触发 ae ≤ n(n+1)/2·dstep → 施加 (n-1), 链式精确收敛;
+     *    制动总距离 (施加 n-1..0) = n(n-1)/2·dstep, 与步骤 8 制动点一致。 */
+    double pos = g_axis[j].current_cmd_pos;
+    double err = I->mpg_target - pos;
+    double ae  = (err < 0.0) ? -err : err;
+    int sgn_n = (n > 0) - (n < 0);
+    int sgn_e = (err > 0.0) - (err < 0.0);
+    int nnew;
+    if (n != 0 && ((err > 0.0) != (n > 0))) {
+        nnew = n - sgn_n;   /* 反向指令: 先减速过 0 (下拍加速分支接管换向) */
+    } else if (ae <= 0.5 * (double)an * ((double)an + 1.0) * dstep_j) {
+        nnew = n - sgn_n;   /* 减速 (n=0 时 sgn_n=0 → 保持 0, 交由 snap 收尾) */
+    } else if (ae <= 0.5 * (double)(an + 1) * ((double)an + 2.0) * dstep_j) {
+        nnew = n;           /* 保持 */
+    } else {
+        nnew = n + sgn_e;   /* 加速 */
+        int anl = (nnew < 0) ? -nnew : nnew;
+        if (anl > n_lim_j) nnew = (nnew > 0) ? n_lim_j : -n_lim_j;
+    }
+    pos += (double)nnew * dstep_j;
+    I->mpg_vel_n = nnew;
+
+    /* 10. 收尾: 速度归零且剩余误差 < 1 格 → 精确贴齐目标并退出空闲
+     *     (离散律的亚格残差用 snap 消除; 残差 > 1 格时加速分支会继续追) */
+    int idle_exit = 0;
+    double resid = I->mpg_target - pos;
+    if (nnew == 0 && resid <= dstep_j && resid >= -dstep_j) {
+        pos = I->mpg_target;
+        idle_exit = 1;
+    }
+
+    g_axis[j].current_cmd_pos   = pos;
+    I->current_pos[j]           = pos;
+    I->time_scale               = 0.0;
+
+    if (idle_exit) {
+        I->mpg_active        = 0;
+        I->mpg_axis_idx      = -1;
+        I->mpg_gate_latched  = 0;
+        I->mpg_clamp_latched = 0;
+        api_sync_planner_cursor();   /* plan_cursor 回归当前指令位 (SafeLift DONE 先例) */
+        I->time_scale        = 1.0;
+    }
+    return 1;   /* 本拍动过位置: 冻结段消费 */
+}
+
+/* ====================================================================
  * 逐轴伺服状态机辅助 (2026-11-27) — RT 内联
  * @Context: 1ms Hard-RT Thread (EtherCAT)
  * @Danger: 仅整数运算 + 字段赋值 + 常量串 EventLogger_Push。
@@ -572,6 +826,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
             if (!g_sim_mode && ctx.slavelist[0].hasdc && (wkc > 0))
                 ec_sync(ctx.DCtime, cycletime, &toff);
 
+            overtravel_rt_inputs();
+
             // ---- P1-3 (2026-09-12): 软 PLC 看门狗 ----
             // RUNNING 且 heartbeat 30ms 未刷新 → 软停机 + 事件 0x0004 (单次锁存,
             // heartbeat 恢复流动自动解除锁存重武装)。非 RUNNING 不武装 (EMPTY/
@@ -636,7 +892,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                  * 设计: 与 emergency_kill 同周期触发, RT 后续在安全点 (HOLD_PAUSED)
                  *       才真正启动抬升, 避免与 feedhold 平滑刹车冲突.
                  * 幂等保护: 仅 IDLE→PENDING, 已 PENDING/RUNNING/DONE 时 no-op. */
-                if (g_safe_lift_cfg.enabled && g_safe_lift_cfg.auto_on_alarm
+                if (!overtravel_locked() && g_safe_lift_cfg.enabled && g_safe_lift_cfg.auto_on_alarm
                     && g_interpolator.safe_lift_state == 0) {
                     g_interpolator.safe_lift_state  = 1;  /* PENDING */
                     g_interpolator.safe_lift_pending_fresh = 1;  /* 本 cycle 刚入 PENDING */
@@ -700,7 +956,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     int mutex_ok = (g_interpolator.safe_lift_state == 0
                                     && g_interpolator.alarm_reset_request == 0
                                     && atomic_load_explicit(&g_interpolator.jog_active_req,
-                                                            memory_order_acquire) == 0);
+                                                            memory_order_acquire) == 0
+                                    && g_interpolator.mpg_active == 0);
                     if (g_interpolator.homing_state == 0 && mutex_ok) {
                         g_interpolator.homing_state = 1;  /* PENDING */
                         g_interpolator.homing_pending_fresh = 1;  /* P0-1 fix: PENDING 至少可见一周期 */
@@ -738,7 +995,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
             // 若复位逻辑在门控内，op_ready=0 时请求永远无法被消费 → 死锁。
             // 但消费条件必须同时满足：插补器已停稳 + 驱动器全部就绪。
             // 若驱动器仍在 case 4 故障恢复中，此条件不满足，RT 线程安全空转等待。
-            if(g_interpolator.alarm_reset_request){
+            if(g_interpolator.alarm_reset_request && !overtravel_braking()){
                 /* P0-3 SafeLift: alarm_reset 与抬升状态机的协同
                  *   state==2 (RUNNING): 拒绝本周期清, 等下个 cycle 抬完. 否则 Z 卡在
                  *                        工件与安全高度之间, 下次 motion 必撞.
@@ -762,6 +1019,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                               memory_order_release);
                         g_interpolator.jog_axis_idx = -1;
                     }
+                    /* MPG: 同款强停 (rt_mpg_force_idle 内部幂等, 已空闲则无操作) */
+                    rt_mpg_force_idle();
                 /* 门 = 每轴都已到终态 (就绪或故障锁存) 且总线无故障: 锁存轴不再永久挡住复位 */
                 if(rt_servo_settled() && (!g_interpolator.is_moving || g_interpolator.hold_state == HOLD_PAUSED)){
                     /* P0-1 Homing: 残留状态清理 (仅复位真正执行时回打):
@@ -800,6 +1059,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         g_interpolator.current_pos[j] = g_axis[j].current_cmd_pos;
                     }
                     api_sync_planner_cursor();
+                    overtravel_rt_reset();
                     atomic_store_explicit(&g_sys_alarm_state, 0, memory_order_release);
                     /* 2026-11-25: 报警复位是程序 Stop 的超集 (同样丢弃全队列), 顺手取走
                      * 尚未执行的 Stop 请求, 防其悬挂到之后的运动上被延迟执行。
@@ -839,6 +1099,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                           memory_order_release);
                     g_interpolator.jog_axis_idx = -1;
                 }
+                /* MPG: 同款强停 (幂等) */
+                rt_mpg_force_idle();
                 g_interpolator.is_moving = 0;
                 g_interpolator.is_waiting_mcode = 0;
                 g_interpolator.pause_request = 0;
@@ -1085,7 +1347,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 if (eff_scale > 1.0) eff_scale = 1.0;  // v1 不允许超 100% (待 v2 envelope 验证)
                 if (eff_scale < 0.0) eff_scale = 0.0;  // 防御 (override 不应为负, 但 clamp 兜底)
             }
-            double ms_budget = eff_scale;
+            double ms_budget = overtravel_locked() ? 0 : eff_scale;
             int rt_iter = 0;
 
             /* P0-3 SafeLift: RUNNING 每周期动作 (段消费 while 之前, PDO 写入之前)
@@ -1253,6 +1515,10 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 }   /* F1 else (非报警) 结束 */
             }
 
+            /* MPG 手轮: 追目标规划器 (JOG 块之后; 活动期与段消费互斥)。
+             * 动过位置即冻结本拍段消费 (与 JOG 置 ms_budget=0 同款)。 */
+            if (rt_mpg_step()) ms_budget = 0.0;
+
             // 论文1 S10: 记录本周期虚拟时间预算起点 (SafeLift/Homing/JOG 冻结路径
             // 已把 ms_budget 置 0, 故此处捕获的是"实际可推进"的预算)。
             // 周期末 (ms_budget_initial - ms_budget) = 本周期真实推进的虚拟时间。
@@ -1262,7 +1528,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                    && g_interpolator.safe_lift_state != 2
                    && g_interpolator.homing_state != 2
                    && atomic_load_explicit(&g_interpolator.jog_active_req,
-                                            memory_order_acquire) == 0) {
+                                            memory_order_acquire) == 0
+                   && g_interpolator.mpg_active == 0) {
                 rt_iter++;
 
                 // (1) M 代码屏障: 冻结插补,等待 mcode_wait_timer 计时
@@ -1468,6 +1735,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 }
             }  // end while
 
+            overtravel_rt_output();
+
             // ---- 论文1 S10: 周期级计时累加 ----
             // @Context: 1ms Hard-RT Thread (EtherCAT)
             // @Danger: 仅减法/加法/比较, NO BLOCKING / NO MATH.H / NO PRINTF.
@@ -1553,6 +1822,15 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 jog_stop_flush = 3;
             }
             prev_jog_active = cur_jog_active;
+            // MPG: 与 jog_stop_flush 同款 — mpg_active 1->0 下降沿后补记 3 个
+            //   cycle, 保证 idle 退出 / ramp-stop 终态 (mpg_active=0) 至少落盘一次。
+            static int prev_mpg_active  = 0;
+            static int mpg_stop_flush   = 0;
+            int cur_mpg_active = g_interpolator.mpg_active;
+            if (prev_mpg_active != 0 && cur_mpg_active == 0) {
+                mpg_stop_flush = 3;
+            }
+            prev_mpg_active = cur_mpg_active;
             int should_log_this_cycle = current_is_moving || just_loaded_seg
                                      || just_finished_seg
                                      || force_log || in_mcode_wait
@@ -1570,13 +1848,21 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                      || (atomic_load_explicit(&g_interpolator.jog_active_req,
                                                               memory_order_acquire) != 0)
                                      || (g_interpolator.homing_state != 0)
+                                     // MPG: 手轮期间追目标规划器直接写 current_cmd_pos
+                                     // (time_scale=0, is_moving=0), 同理必须显式落盘,
+                                     // 否则整段手轮轨迹漏记 (WP6 场景 1/2 取证依赖)。
+                                     || (g_interpolator.mpg_active != 0)
                                      // P0-1: JOG 停止下降沿补记 (见上 jog_stop_flush)
-                                     || (jog_stop_flush > 0);
+                                     || (jog_stop_flush > 0)
+                                     || (mpg_stop_flush > 0);
             if (force_log) {
                 atomic_store_explicit(&g_sim_force_log, 0, memory_order_release);
             }
             if (jog_stop_flush > 0) {
                 jog_stop_flush--;
+            }
+            if (mpg_stop_flush > 0) {
+                mpg_stop_flush--;
             }
 
             // 探针速度基准: 物理瞬时速度 v_current
@@ -1680,6 +1966,22 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                 atomic_load_explicit(&g_interpolator.jog_active_req,
                                                       memory_order_acquire),
                                 g_interpolator.jog_axis_idx,
+                                // MPG 手轮: 追目标规划器 4 字段
+                                g_interpolator.mpg_active,
+                                g_interpolator.mpg_axis_idx,
+                                (g_interpolator.mpg_active
+                                    && g_interpolator.mpg_axis_idx >= 0
+                                    && g_interpolator.mpg_axis_idx < AXIS_NUM)
+                                    ? (g_interpolator.mpg_target
+                                       - g_axis[g_interpolator.mpg_axis_idx].current_cmd_pos)
+                                    : 0.0,
+                                (g_interpolator.mpg_axis_idx >= 0
+                                 && g_interpolator.mpg_axis_idx < AXIS_NUM
+                                 && g_axis[g_interpolator.mpg_axis_idx].max_acc > 0.0)
+                                    ? ((double)g_interpolator.mpg_vel_n
+                                       * g_axis[g_interpolator.mpg_axis_idx].max_acc
+                                       * g_interpolator.mpg_accel_frac * 0.001)
+                                    : 0.0,
                                 // v2 (2026-07-20): home_offset + homing_shift 暴露
                                 ho_dump, hs_dump);
             }

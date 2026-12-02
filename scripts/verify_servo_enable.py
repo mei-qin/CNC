@@ -15,7 +15,7 @@
       Program.Start=-4, Home.Axis(X)=0
   T4  总线故障: 注入 → 报警 + 掩码清零; 注入未撤销时复位 = -3; 撤销后不复位仍锁存;
       复位 → 全轴回使能, 报警清
-  T8  快照 v5 (9528): version=5, 掩码/逐轴状态与 RPC 一致; 总线故障时 bus_fault=1
+  T8  快照 v6 (9528): version=6 (472→492, v5 字段偏移不变), 掩码/逐轴状态与 RPC 一致; 总线故障时 bus_fault=1
   T6  SIGTERM (带一个空闲 RPC 连接) 与 RPC Close: 优雅下电 + 进程退出码 0
   T7  3 轴档案 (sim hw): 配置掩码 0x07, 3 轴就绪, 其余轴不参与, 启动不挂起
 """
@@ -458,12 +458,13 @@ def t4_t8_bus():
     # ---- T8 ----
     try:
         ack, hdr, payload, crc_ok = read_snapshot()
-        ver_ok = (ack[0] == 0x534E414B and ack[1] == 5 and hdr[1] == 5 and hdr[2] == 472)
+        # 2026-12-02 snapshot v6 (MPG 尾部 +20B: 472→492), v5 字段偏移全部不变
+        ver_ok = (ack[0] == 0x534E414B and ack[1] == 6 and hdr[1] == 6 and hdr[2] == 492)
         states = struct.unpack_from("<5s", payload, 440)[0]
         bus = payload[445]
         sws = struct.unpack_from("<5H", payload, 448)
         rdy, lt, cfg = struct.unpack_from("<III", payload, 460)
-        report("T8 9528 ack + frame version == 5, payload 472B, crc ok", ver_ok and crc_ok,
+        report("T8 9528 ack + frame version == 6 (v5 字段偏移不变), payload 492B, crc ok", ver_ok and crc_ok,
                "ack=0x%08X v%d frame v%d len %d crc=%s" % (ack[0], ack[1], hdr[1], hdr[2], crc_ok))
         report("T8 v5 fields match RPC (rdy/lt/cfg = 0x1F/0/0x1F, all OP_ENABLED)",
                rdy == ALL5 and lt == 0 and cfg == ALL5 and states == b"\x02" * 5 and bus == 0,

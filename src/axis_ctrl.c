@@ -1,3 +1,4 @@
+#include "overtravel.h"
 #include "axis_ctrl.h"
 #include "global_def.h"
 #include "soem/soem.h"
@@ -819,6 +820,7 @@ static int api_push_trajectory_impl_inner(double target_pos[AXIS_NUM],
         uint32_t rdy = atomic_load_explicit(&g_servo_ready_mask, memory_order_acquire);
         if (cfg == 0 || (need & ~rdy) != 0) return -1;
     }
+    if (overtravel_locked()) return -1;
     if(!check_soft_limits(target_pos)) return -1;
 
     if(speed_sec_mm <= 0.0) {
@@ -1335,6 +1337,7 @@ static int api_push_trajectory_impl_inner(double target_pos[AXIS_NUM],
 // @Thread-Safety: Lock-Free SPSC 队列 (假设生产者串行调用)
 int api_push_mcode(int m_code, double s_value, double p_value, double q_value, double r_value)
 {
+    if (overtravel_locked()) return -1;
     if(atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire)==1) {
         printf("[SAFETY] 系统报警中，拒绝入队M代码指令！\n");
         return -1;
@@ -1507,7 +1510,7 @@ void api_motion_resume(){
 // 再提交 RT 清队列请求。否则 parser 会继续基于报警前 cursor 推 target_pos 段,
 // RT 清队列后新段继续入队 → dir_vec 撕裂物理位置 → 飞车。
 int api_alarm_reset(void){
-    if(atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire)==0){
+    if(atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire)==0 && !overtravel_locked()){
         printf("[Alarm] 当前无报警，无需复位\n");
         return 0;
     }
@@ -2426,6 +2429,14 @@ void axis_homing(int axis_idx)
 
     // ⑦ FAULT 路径: 单轴回滚 + state=4. v2: 回滚 homing_shift (home_offset 不变).
     if (fault) {
+        if (overtravel_enabled()) {
+            /* Armed sessions support method 35 only. RT owns the mechanical
+             * coordinates; a stale pre-home snapshot must never reach CSP. */
+            g_interpolator.homing_state = 4;
+            atomic_store(&g_sys_alarm_state, 1);
+            EventLogger_Push(SEVERITY_ALARM, source, 0x0008, axis_idx, "homing aborted at current position");
+            return;
+        }
         for (int s = 0; s < slave_count; s++) {
             g_axis[axis_idx].homing_shift[s] = ho_snap[s];
         }
@@ -2474,8 +2485,11 @@ void axis_homing(int axis_idx)
     //     (plan_cursor 残留旧值 = 2026-07-20 hotfix; target/start 残差 =
     //     2026-08-27 fix, 均并入此处)
     double home_target = g_interpolator.homing_target_pos;
-    g_axis[axis_idx].current_cmd_pos = home_target;
-    g_interpolator.current_pos[axis_idx] = home_target;
+    if (overtravel_locked()) return;
+    if (!overtravel_enabled()) {
+        g_axis[axis_idx].current_cmd_pos = home_target;
+        g_interpolator.current_pos[axis_idx] = home_target;
+    }
     __sync_synchronize();
     plan_cursor[axis_idx] = home_target;
     g_interpolator.target_pos[axis_idx] = home_target;
@@ -2500,6 +2514,11 @@ void axis_homing(int axis_idx)
 // 返回: 0=全部成功, -1=有轴 FAULT (已回滚)
 int axis_homing_multi(const int *axis_indices, int count, int source)
 {
+    if (overtravel_locked()) return -1;
+    if (overtravel_enabled() && axis_indices) {
+        for (int i = 0; i < count && i < AXIS_NUM; ++i)
+            if (axis_indices[i] < 0 || axis_indices[i] >= AXIS_NUM || g_homing_cfg.axis[axis_indices[i]].method != 35) return -1;
+    }
     if (axis_indices == NULL || count <= 0) return -1;
 
     // ① 快照所有目标轴 (rollback 用). v2: snapshot homing_shift (home_offset 是常量, 无需 snapshot).
@@ -2519,6 +2538,7 @@ int axis_homing_multi(const int *axis_indices, int count, int source)
     // ② 顺序回零 (Z → X → Y → B → C)
     for (int i = 0; i < count; i++) {
         int idx = axis_indices[i];
+        if (overtravel_locked()) return -1;
         g_interpolator.homing_axis_idx = idx;
         /* v1.5: 逐轴刷新运行 method (axis_homing 以 homing_method_in_use 为准)
          * + 回零目标 = 当前激活 WCS 逻辑零点的 G53 投影 (G53: 0; G54..: work offset;
@@ -2611,7 +2631,9 @@ int axis_homing_multi(const int *axis_indices, int count, int source)
         // ③ 任一轴 FAULT → 回滚所有已成功轴
         //    kickoff_fault 本地标志优先: FAULT 置 4 后到本检测之间的 EventLogger/
         //    printf 让出点理论上可被 RT alarm_reset 路径清回 0, 局部变量免竞争
+        if (overtravel_locked()) return -1;
         if (kickoff_fault || g_interpolator.homing_state == 4) {
+            if (overtravel_enabled()) return -1;
             printf("[Homing] HomeAll 第 %d 轴 (%s) FAULT, 触发全量回滚\n",
                    i, g_axis[idx].axis_name);
             for (int j = 0; j <= i && j < AXIS_NUM; j++) {

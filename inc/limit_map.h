@@ -70,6 +70,7 @@ typedef struct {
     int input;        /* LimitInput_t */
     int active_high;  /* DI1-4 有效电平: 1=高有效 0=低有效; NL/PL 忽略本字段 */
     int configured;   /* 0 = 档案未配置该方向 */
+    double stop_distance; /* optional simulated overtravel budget in axis units */
 } LimitSrcCfg_t;
 
 /* ---- 单 轴×方向 诊断输出 ---- */

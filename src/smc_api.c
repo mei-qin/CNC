@@ -1,3 +1,4 @@
+#include "overtravel.h"
 #include "smc_api.h"
 #include "global_def.h"
 #include "ecat_core.h"
@@ -14,6 +15,7 @@
 #include "plc_core.h"           /* P1.5-2: plc_core_force_var */
 #include "gl10_input.h"
 #include "limit_map.h"          /* Phase 1: 限位映射共用逻辑 */
+#include "mpg.h"                /* MPG 手轮: 共享快照发布 (seqlock) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -140,6 +142,8 @@ static void *sim_boot_fault_clear_fn(void *arg)
 // ================== 系统管理 ==================
 int SMC_InitAndStart(const char *netif_name)
 {
+    if (overtravel_enabled() && !atomic_load(&g_rt_exit)) return -1;
+    if (overtravel_init(g_sim_mode && netif_name && strcmp(netif_name, "sim") == 0)) return -1;
     printf("[SMC_API] 正在初始化运动控制内核...\n");
 
     // 允许经 RPC INIT_AND_START 在 SMC_Close 之后反向重启 (旧兼容路径): 清上一轮的退出/关闭标记
@@ -399,6 +403,7 @@ void SMC_Close(void)
 //                    （生产场景：rpc_server 启动时硬编码 5 轴 fallback，CAM 启动后
 //                     通过 RPC 覆盖同一批轴的 master/slave 配置）
 int SMC_ConfigAxisTopology(const char* axis_name, int is_dual_drive, int master_id, int slave_id){
+    if (overtravel_enabled()) return -1;
     if(axis_name == NULL || axis_name[0] == '\0') {
         printf("[SMC_API] 轴名不能为空！\n");
         return -1;
@@ -544,6 +549,10 @@ int SMC_ConfigGantrySyncAlarm(char axis_letter, int enable, int32_t tolerance_pu
 //   (PDO 脉冲 = 机械坐标 × ppu + home_offset, 红线 #5), 运行中/队列未空一律拒绝。
 //   void 签名保持不变 (拒绝时 printf + 审计事件, 不写 g_axis)。
 void SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit){
+    if (overtravel_enabled()) {
+        printf("[overtravel] pulse scaling is fixed for this simulation session\n");
+        return;
+    }
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
         printf("[SMC_API] 轴 '%c' 未配置，无法设置脉冲当量！\n", toupper((unsigned char)axis_letter));
@@ -564,6 +573,7 @@ void SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit){
 // @Thread-Safety: Requires atomic operations or lock-free design.
 // 写入 g_axis[] 全局数组，仅允许在初始化阶段（加工停止时）调用。
 int SMC_ConfigAxisDynamics(char axis_letter, int type, double max_v, double max_a, double max_d, double equivalent_radius){
+    if (overtravel_enabled()) return -1;
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
         printf("[SMC_API ERROR] 轴 '%c' 未配置！\n", toupper((unsigned char)axis_letter));
@@ -678,7 +688,7 @@ double SMC_GetLogicalPos(char axis_letter) {
 }
 
 int SMC_IsParserRunning() { return g_parser_ctrl.is_running; }
-int SMC_IsMotionDone() { return is_trajectory_finished(); }
+int SMC_IsMotionDone() { return !overtravel_moving() && is_trajectory_finished(); }
 int SMC_GetQueueCount() {
     // 非实时调用方 (UI / 上层管理线程): acquire 读两侧游标,
     // 与生产者 release 写 write_head、RT 消费者 release 写 read_tail 配对,
@@ -699,7 +709,7 @@ int SMC_IsAxisConfigured(char axis_letter) {
 // 普通 int 变量 (is_paused/is_running) 为 UI 显示容许短暂撕裂，不会触发总线错误
 void SMC_GetSystemStatusStr(char* out_str, int max_len) {
     if(out_str == NULL || max_len <= 0) return;
-    if(atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) == 1) {
+    if(overtravel_locked() || atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) == 1) {
         snprintf(out_str, max_len, "ALARM");
     } else if(g_parser_ctrl.is_paused == 1) {
         snprintf(out_str, max_len, "HOLD");
@@ -744,6 +754,7 @@ void SMC_GoZero(char axis_letter, double speed) {
 
 // ================== G代码加工 ==================
 int SMC_RunGCodeFile(const char *filepath) {
+    if (overtravel_locked()) return -1;
     if (g_parser_ctrl.is_running) return -1;
     // 2026-09-09 fail-fast: 文件不可达同步拒绝 (UNC/笔误路径), 不进 parser 异步失败
     {
@@ -895,6 +906,7 @@ static int rerun_file_unchanged(void)
 //          (否则界面预览与实际执行内容不一致)
 //       -4=有伺服轴未就绪 (故障锁存 / 握手中 / 总线故障) — 2026-11-27 逐轴使能门控
 int SMC_RunLoadedProgram(void) {
+    if (overtravel_locked()) return -1;
     if (g_parser_ctrl.is_running) return -2;
 
     // 伺服门控 (2026-11-27): 程序运动是多轴联动, 要求全部已配置轴使能就绪。
@@ -918,6 +930,12 @@ int SMC_RunLoadedProgram(void) {
     // (程序 Stop 走 SMC_StopProgram, 其残余段由上一道 Stop 闸挡住。)
     if (!is_trajectory_finished()) {
         printf("[SMC_API] RunLoadedProgram: 上次运行/点动/回零的残余段仍在执行, 拒绝启动\n");
+        return -2;
+    }
+
+    // MPG 互斥: 手轮追目标规划器活动期拒绝启动程序 (RT 消费环另有 mpg_active 门)
+    if (g_interpolator.mpg_active) {
+        printf("[SMC_API] RunLoadedProgram: MPG 手轮运动中, 拒绝启动\n");
         return -2;
     }
 
@@ -1029,6 +1047,7 @@ int SMC_ResumeSearch(int32_t target_line)
 // 跳段分支丢弃, 边界行拦截生成重定位前导 (激光模态恢复 + SafeZ 抬升/平移/下降)。
 int SMC_ResumeStart(void)
 {
+    if (overtravel_locked()) return -1;
     if (g_parser_ctrl.is_running) return -2;
     if (!atomic_load_explicit(&g_program_resume_ready, memory_order_acquire)) return -1;
     // 伺服门控 (2026-11-27): 续切启动同程序启动, 要求全轴就绪
@@ -1239,6 +1258,7 @@ int SMC_GetProgramStructure(SmcGetProgramStructureRes *out) {
 // 此前"有轴未就绪即拒绝 (-2)": 轴一旦故障就永远无法复位, 只能靠自动复位循环。
 // 返回: 0=已受理 (或无事可做), -1=parser 正在运行, -3=总线故障尚未恢复
 int SMC_ClearAlarm(void) {
+    if (overtravel_braking()) return -1;
     /* 安全闸: parser 正在跑时拒绝清 alarm, 防 RT 清队列时撞刀。
      * 用户应先 Stop 程序, 再 Reset。 */
     if (g_parser_ctrl.is_running) {
@@ -1254,7 +1274,7 @@ int SMC_ClearAlarm(void) {
     /* GL10 限位输入: 上次总线恢复后核对未通过时仍处于失效, 再次复位即重试 */
     int gl10_pending = (!g_sim_mode) && gl10_invalidated();
 
-    if (!alarm && !bus && (lt & cfg) == 0 && !gl10_pending) {
+    if (!alarm && !bus && (lt & cfg) == 0 && !gl10_pending && !overtravel_locked()) {
         printf("[SMC_API] ClearAlarm: 无报警、无锁存轴, 无需复位\n");
         return 0;
     }
@@ -1272,7 +1292,7 @@ int SMC_ClearAlarm(void) {
             printf("[SMC_API] GL10 输入重新核对未通过, 限位诊断保持未知\n");
     }
     /* A diagnostics-only retry must not submit drive reset requests. */
-    if (!alarm && !bus && (lt & cfg) == 0) return 0;
+    if (!alarm && !bus && (lt & cfg) == 0 && !overtravel_locked()) return 0;
 
     int n_reset = 0;
     for (int i = 0; i < AXIS_NUM; i++) {
@@ -1286,7 +1306,7 @@ int SMC_ClearAlarm(void) {
     EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, 0x0040, 0,
                      (n_reset > 0) ? "servo fault reset + ClearAlarm requested by UI"
                                    : "ClearAlarm requested by UI");
-    if (alarm) api_alarm_reset();   /* 设 alarm_reset_request, RT 等各轴到终态后在安全点执行 */
+    if (alarm || overtravel_locked()) api_alarm_reset();   /* 设 alarm_reset_request, RT 等各轴到终态后在安全点执行 */
     return 0;
 }
 
@@ -1495,6 +1515,7 @@ int SMC_InjectSimLimitInput(int slave_id, int valid, uint32_t word)
 {
     if (!g_sim_mode)
         return -2;   /* 任务书一.4: 不新增实机可用的强制输入接口 */
+    if (!overtravel_sim_input(slave_id, valid, word)) return 0;
     return sim_drive_inject_limit_input(slave_id, valid ? 1 : 0, word);
 }
 
@@ -1506,7 +1527,8 @@ int SMC_QueryLimitDiag(SmcLimitDiagEntry_t *out_entries)
     if (!out_entries) return -1;
 
     LimitSample_t gl_inputs[PS_ECAT_TOPO_MAX] = {0};
-    if (!g_sim_mode) gl10_snapshot(gl_inputs, PS_ECAT_TOPO_MAX);
+    if (g_sim_mode) overtravel_sim_snapshot(gl_inputs, PS_ECAT_TOPO_MAX);
+    else gl10_snapshot(gl_inputs, PS_ECAT_TOPO_MAX);
     LimitSample_t samples[PS_ECAT_TOPO_MAX];
     int n_slaves = 0;
     for (int sid = 1; sid <= PS_ECAT_TOPO_MAX; sid++) {
@@ -1785,6 +1807,7 @@ int SMC_ConfigSafeLiftZ(char z_letter, double safe_z_mm,
 // Idempotent: PENDING/RUNNING/DONE 中再调为 no-op, 返回 0
 int SMC_SafeLiftZ(void)
 {
+    if (overtravel_locked()) return -1;
     if (!g_safe_lift_cfg.enabled) {
         printf("[SMC_API] SafeLiftZ 未配置, 调 SMC_ConfigSafeLiftZ 先\n");
         return -1;
@@ -1982,11 +2005,12 @@ int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init)
     return 0;
 }
 
-// 内部 helper: 互斥检查 (SafeLift / Homing / JOG 三者)
+// 内部 helper: 互斥检查 (SafeLift / Homing / JOG / MPG 四者)
 static int homing_mutex_ok(void)
 {
     if (g_interpolator.safe_lift_state != 0) return 0;
     if (atomic_load_explicit(&g_interpolator.jog_active_req, memory_order_acquire) != 0) return 0;
+    if (g_interpolator.mpg_active) return 0;
     return 1;
 }
 
@@ -2054,6 +2078,7 @@ static int spawn_homing_worker(const int *order, int count)
 
 int SMC_HomeAxis(char axis_letter)
 {
+    if (overtravel_locked()) return -1;
     if (!g_homing_cfg.enabled) {
         printf("[SMC_API] HomeAxis 未配置, 调 SMC_ConfigHomingAll 先\n");
         return -1;
@@ -2098,6 +2123,7 @@ int SMC_HomeAxis(char axis_letter)
 
 int SMC_HomeAll(void)
 {
+    if (overtravel_locked()) return -1;
     if (!g_homing_cfg.enabled || g_homing_cfg.order_count == 0) {
         printf("[SMC_API] HomeAll 未配置, 调 SMC_ConfigHomingAll 先\n");
         return -1;
@@ -2138,6 +2164,7 @@ int SMC_HomeAll(void)
 // 回零 → 整体拒绝 (与 HomeAll 的 all-or-nothing 语义一致, 防半途误解)。
 int SMC_HomeOrder(const char *axis_letters)
 {
+    if (overtravel_locked()) return -1;
     if (!g_homing_cfg.enabled) {
         printf("[SMC_API] HomeOrder 未配置, 调 SMC_ConfigHomingAll 先\n");
         return -1;
@@ -2205,6 +2232,7 @@ int SMC_HomeOrder(const char *axis_letters)
 // axis_letter: 单轴字母 或 SMC_AXIS_ALL 全轴。
 int SMC_SetOriginHere(char axis_letter)
 {
+    if (overtravel_locked()) return -1;
     if (g_coord_mgr.current_coord == COORD_G53) {
         printf("[SMC_API] SetOriginHere: 当前 G53 模态, 先激活工件坐标系 (G54..G59)\n");
         return -1;
@@ -2297,6 +2325,7 @@ int SMC_JogStart(char axis_letter, int direction, double speed_mm_s)
         smc_reject_servo(idx, "JOG rejected: axis servo not ready");
         return -3;
     }
+    if (overtravel_locked()) return overtravel_retreat(idx, direction, speed_mm_s);
     // 三功能互斥。homing DONE(3) 除外 — 已完成静止态, 不占用资源
     // (PENDING/RUNNING/FAULT 仍封锁; FAULT 需 System.Reset 确认, 保持工业语义)。
     // 背景: 回零完成后 state 停在 3 不自动回 IDLE (仅 CancelHoming/报警复位清),
@@ -2306,6 +2335,12 @@ int SMC_JogStart(char axis_letter, int direction, double speed_mm_s)
         || g_parser_ctrl.is_running) {
         printf("[SMC_API] JogStart 与 Homing/SafeLift/parser 冲突 (homing_state=%d)\n",
                g_interpolator.homing_state);
+        return -1;
+    }
+    // MPG 互斥: 手轮追目标规划器活动期拒绝寸动 (RT 侧另有 gate 兜底 TOCTOU)
+    if (g_interpolator.mpg_active) {
+        printf("[SMC_API] JogStart 与 MPG 手轮冲突 (axis=%d)\n",
+               g_interpolator.mpg_axis_idx);
         return -1;
     }
     // 检查当前是否已 JOG (单轴 JOG 模式 v1)
@@ -2331,6 +2366,7 @@ int SMC_JogStart(char axis_letter, int direction, double speed_mm_s)
 
 int SMC_JogStop(char axis_letter)
 {
+    if (overtravel_locked()) { overtravel_stop_retreat(); return 0; }
     if (axis_letter == SMC_AXIS_ALL) {
         atomic_store_explicit(&g_interpolator.jog_active_req, 0, memory_order_release);
         g_interpolator.jog_axis_idx = -1;
@@ -2372,6 +2408,113 @@ double SMC_JogGetPos(char axis_letter)
     int idx = axis_lookup(axis_letter);
     if (idx < 0) return 0.0;
     return g_axis[idx].current_cmd_pos;
+}
+
+// ================== MPG 手轮: 虚拟注入 / 配置 / 状态 (2026-12-02) ==================
+// @Context: Non-RealTime Background Thread (RPC 0x008F/0x0090/0x0091)
+// @Safe: 互斥 + seqlock 发布 + EventLogger, 可阻塞。
+// @Thread-Safety: g_mpg_shared 写者集合经 mpg_read_current/mpg_commit 序列化。
+
+int SMC_MpgInject(char axis_letter, int32_t delta, double scale_mm, int enable)
+{
+    int idx = axis_lookup(axis_letter);
+    if (idx < 0) {
+        printf("[SMC_API] MpgInject 轴 '%c' 未配置\n",
+               toupper((unsigned char)axis_letter));
+        return -1;
+    }
+    if (scale_mm < 0.0 || !isfinite(scale_mm)) return -1;
+
+    MpgShared_t s;
+    mpg_read_current(&s);
+
+    /* 软使能关闭: 仅发布 enabled=0 (RT 闸门 4 → 受控减速停, 计数吞掉)。
+     * 不做闸门检查 — 关使能永远放行 (与 SMC_JogStop 同语义)。 */
+    if (!enable) {
+        s.enabled = 0;
+        mpg_commit(&s);
+        return 0;
+    }
+
+    /* 闸门与 JOG_START 同序: 模式互斥 → 伺服就绪 */
+    if ((g_interpolator.homing_state != 0 && g_interpolator.homing_state != 3)
+        || g_interpolator.safe_lift_state != 0
+        || g_parser_ctrl.is_running
+        || atomic_load_explicit(&g_interpolator.jog_active_req,
+                                memory_order_acquire) != 0) {
+        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004B, idx,
+                         "mpg inject rejected: mode conflict");
+        return -3;
+    }
+    if (!SMC_IsServoAxisReady(idx)) {
+        smc_reject_servo(idx, "MPG rejected: axis servo not ready");
+        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004B, idx,
+                         "mpg inject rejected: servo not ready");
+        return -3;
+    }
+
+    /* 互斥锁内读改写 (read_current 已释放锁, 这里 commit 串行化最终写回;
+     * 多 RPC 并发注入各自 read-modify-commit, 短临界区可接受) */
+    s.counts[idx] += delta;
+    s.active_axis  = (char)toupper((unsigned char)axis_letter);
+    s.enabled      = 1;
+    s.device_state = MPG_DEV_VIRTUAL;   /* USB 在线时由 USB 线程改写回 MPG_DEV_USB */
+    if (scale_mm > 0.0) s.scale_mm = scale_mm;
+    s.stamp_ns = (uint64_t)time(NULL) * 1000000000ull;
+    mpg_commit(&s);
+    return 0;
+}
+
+int SMC_MpgConfigure(int vel_mode, double accel_fraction, int enable)
+{
+    if (vel_mode != 0 && vel_mode != 1) return -1;
+    if (!(accel_fraction >= 0.05 && accel_fraction <= 1.0)
+        || !isfinite(accel_fraction)) return -1;
+
+    /* RT 生效值: double 单字对齐写, RT 容忍一拍撕裂 (rt_mpg_step 有 clamp) */
+    g_interpolator.mpg_accel_frac = accel_fraction;
+
+    MpgShared_t s;
+    mpg_read_current(&s);
+    s.vel_mode = (uint8_t)vel_mode;
+    s.enabled  = enable ? 1u : 0u;
+    s.stamp_ns = (uint64_t)time(NULL) * 1000000000ull;
+    mpg_commit(&s);
+
+    param_store_notify_mpg(vel_mode, accel_fraction);
+    printf("[SMC_API] MpgConfigure: vel_mode=%d accel_fraction=%.2f enable=%d\n",
+           vel_mode, accel_fraction, enable);
+    return 0;
+}
+
+int SMC_MpgStatus(SmcMpgStatusRes *out)
+{
+    if (out == NULL) return -1;
+    memset(out, 0, sizeof(*out));
+
+    MpgShared_t s;
+    mpg_read_current(&s);
+    out->ret_code     = 0;
+    out->active_axis  = (uint8_t)s.active_axis;
+    out->enabled      = s.enabled;
+    out->vel_mode     = s.vel_mode;
+    out->device_state = s.device_state;
+    out->epoch        = s.epoch;
+    out->scale_mm     = s.scale_mm;
+    for (int a = 0; a < AXIS_NUM; ++a) out->counts[a] = s.counts[a];
+
+    /* RT best-effort (单写者字段, 允许瞬间撕裂; 仅诊断显示) */
+    out->moving_axis    = g_interpolator.mpg_axis_idx;
+    out->moving         = g_interpolator.mpg_active ? 1u : 0u;
+    out->vel_n          = g_interpolator.mpg_vel_n;
+    out->target_pos     = g_interpolator.mpg_target;
+    out->accel_fraction = g_interpolator.mpg_accel_frac;
+    int j = g_interpolator.mpg_axis_idx;
+    if (j >= 0 && j < AXIS_NUM) {
+        double dv = g_axis[j].max_acc * g_interpolator.mpg_accel_frac * 0.001;
+        out->vel_mm_s = (double)g_interpolator.mpg_vel_n * dv * 1000.0;
+    }
+    return 0;
 }
 
 // ================== 辅助状态查询 API ==================

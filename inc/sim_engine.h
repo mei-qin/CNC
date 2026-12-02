@@ -75,6 +75,11 @@ typedef struct {
     int      homing_axis_idx;             // 当前回零轴 (-1=HomeAll)
     int      jog_active;                  // 0/1
     int      jog_axis_idx;                // JOG 中的轴 (-1=未激活)
+    // ---- MPG 手轮 (2026-12-02): 追目标规划器 CSV 追踪 ----
+    int      mpg_active;                  // 0/1 (RT 规划器活动)
+    int      mpg_axis_idx;                // 规划器驱动轴 (-1=空闲)
+    double   mpg_target_err_mm;           // target - current_cmd_pos (mm, 落点取证)
+    double   mpg_vel_mm_s;                // 周期速度推导 (vel_n × dv, dv=max_acc×frac×0.001 [mm/s])
     // ---- v2 home_offset 常量化 (2026-07-20): CSV 暴露 home_offset + homing_shift ----
     // 用途: T1 验证 home_offset 首周期后不变; T2 验证 homing 后 homing_shift 变化
     // 取每轴主站 [0] (双驱从站 [1] 不暴露, 避免列爆炸; 必要时另起 dump)
@@ -186,6 +191,11 @@ static inline void sim_engine_push(uint64_t cycle, double virtual_time_ms,
                                      int homing_axis_idx,
                                      int jog_active,
                                      int jog_axis_idx,
+                                     // MPG 手轮 (2026-12-02): CSV 4 列
+                                     int mpg_active,
+                                     int mpg_axis_idx,
+                                     double mpg_target_err_mm,
+                                     double mpg_vel_mm_s,
                                      // v2 (2026-07-20): home_offset 常量化 CSV 暴露
                                      const int32_t home_offset_dump[AXIS_NUM],
                                      const int32_t homing_shift_dump[AXIS_NUM]);
@@ -223,6 +233,11 @@ static inline void sim_engine_push(uint64_t cycle, double virtual_time_ms,
                                      int homing_axis_idx,
                                      int jog_active,
                                      int jog_axis_idx,
+                                     // MPG 手轮 (2026-12-02): CSV 4 列
+                                     int mpg_active,
+                                     int mpg_axis_idx,
+                                     double mpg_target_err_mm,
+                                     double mpg_vel_mm_s,
                                      const int32_t home_offset_dump[AXIS_NUM],
                                      const int32_t homing_shift_dump[AXIS_NUM])
 {
@@ -283,6 +298,11 @@ static inline void sim_engine_push(uint64_t cycle, double virtual_time_ms,
     r->homing_axis_idx      = homing_axis_idx;
     r->jog_active           = jog_active;
     r->jog_axis_idx         = jog_axis_idx;
+    // MPG 手轮 (2026-12-02): 4 列 (与表头顺序一致)
+    r->mpg_active           = mpg_active;
+    r->mpg_axis_idx         = mpg_axis_idx;
+    r->mpg_target_err_mm    = mpg_target_err_mm;
+    r->mpg_vel_mm_s         = mpg_vel_mm_s;
     // v2 (2026-07-20): home_offset 常量化 CSV 暴露 (T1/T2 验证用)
     for (int i = 0; i < AXIS_NUM; i++) {
         r->home_offset_dump[i]  = home_offset_dump[i];

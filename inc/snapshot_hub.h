@@ -57,7 +57,8 @@ extern "C" {
 
 /* ---- 帧标识 (与 SmcPushFrameHeader.magic 一致) ---- */
 #define SMC_SNAPSHOT_MAGIC    0x534E4150u   /* "SNAP" little-endian */
-#define SMC_SNAPSHOT_VERSION  5u   /* v5: 逐轴伺服状态字段 (2026-11-27, 契约 §29-2, 追加在结构体末尾)
+#define SMC_SNAPSHOT_VERSION  6u   /* v6: MPG 手轮字段 (2026-12-02, 追加在结构体末尾)
+                                    *      v5: 逐轴伺服状态字段 (2026-11-27, 契约 §29-2)
                                     *      v4: P2-A 实时倍率字段 (2026-07-16)
                                     *      v3: 加 current_seg_id + segment_progress 字段 (2026-07-13, P0-c) */
 
@@ -186,6 +187,17 @@ typedef struct {
     uint32_t servo_ready_mask;             /* bit i = 轴 i Operation enabled */
     uint32_t servo_latched_mask;           /* bit i = 轴 i 故障锁存, 等 System.Reset */
     uint32_t servo_config_mask;            /* bit i = 轴 i 已配置从站 */
+
+    /* === v6: MPG 手轮 (2026-12-02, RT 单写者镜像 + 设备共享快照 best-effort) ===
+     * mpg_axis: 0=无轴选, 否则轴字母 ('X'..'B'); mpg_device_state: 0 无 1 虚拟 2 USB。
+     * mpg_vel_mm_s = mpg_vel_n × dv (RT 推导, 空闲=0, dv=max_acc×frac×0.001 [mm/s]);
+     * mpg_target_pos = 规划目标 (机械绝对 mm, 与 machine_pos 同域)。 */
+    int8_t   mpg_axis;
+    uint8_t  mpg_moving;                   /* 1 = RT 追目标规划器活动 (mode_flags bit5 同源) */
+    uint8_t  mpg_device_state;
+    uint8_t  _pad_mpg;
+    double   mpg_vel_mm_s;
+    double   mpg_target_pos;
 } SMC_Snapshot_t;
 
 #pragma pack(pop)

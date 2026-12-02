@@ -23,6 +23,7 @@
                            * 必须在 snapshot_hub.h 之前, 确保 AXIS_NUM 用 axis_cfg.h 的权威值,
                            * 不触发 snapshot_hub.h 的 fallback (#define AXIS_NUM 5) */
 #include "snapshot_hub.h"
+#include "smc_protocol.h" /* v6: SMC_MODE_MPG_ACTIVE (mode_flags 快照局部 OR) */
 #include <string.h>
 
 /* ---- 静态分配 (RT 禁 malloc) ---- */
@@ -163,6 +164,22 @@ void SnapshotHub_Publish(uint32_t cycle)
     p->servo_ready_mask  = atomic_load_explicit(&g_servo_ready_mask, memory_order_relaxed);
     p->servo_latched_mask = atomic_load_explicit(&g_servo_latched_mask, memory_order_relaxed);
     p->servo_config_mask = atomic_load_explicit(&g_servo_config_mask, memory_order_relaxed);
+
+    /* v6: MPG 手轮 (RT 单写者 mpg_* 镜像 + 设备状态; 推导速度按当前轴动力学) */
+    p->mpg_axis         = g_interpolator.mpg_axis_sel;
+    p->mpg_moving       = g_interpolator.mpg_active ? 1u : 0u;
+    p->mpg_device_state = g_interpolator.mpg_dev_state;
+    p->_pad_mpg         = 0;
+    {
+        int j = g_interpolator.mpg_axis_idx;
+        double dv = (j >= 0 && j < AXIS_NUM && g_axis[j].max_acc > 0.0)
+                    ? g_axis[j].max_acc * g_interpolator.mpg_accel_frac * 0.001 : 0.0;
+        p->mpg_vel_mm_s   = (double)g_interpolator.mpg_vel_n * dv;
+        p->mpg_target_pos = g_interpolator.mpg_target;
+    }
+    /* SMC_MODE_MPG_ACTIVE: 快照局部 OR — 不回写 g_interpolator.mode_flags
+     * (那是 SMC_SetOverride 的非实时写域, RT 直写会竞争) */
+    if (p->mpg_moving) p->mode_flags |= (int32_t)SMC_MODE_MPG_ACTIVE;
 
     /* flags 位图聚合 (SDK 端做 RUN/HOLD/ALARM 语义聚合更方便) */
     uint32_t fl = 0;

@@ -89,6 +89,13 @@ extern "C" {
  * MANUAL=6:  0x0040 ClearAlarm req / 0x0041 alarm cleared (RT confirmed)
  *            0x0046 运动请求因伺服未就绪被拒 (JOG / 回零 / 程序启动, 2026-11-27)
  *            0x0044 safe_lift config rejected (over soft limit)
+ *            0x0047 MPG 手轮运动开始 (INFO, value=轴 idx, 2026-12-02)
+ *            0x0048 MPG 闸门受控减速停 (WARN, value=原因码:
+ *                    1 feedhold / 2 伺服未就绪 / 3 模式冲突 (homing|SafeLift|程序|
+ *                    JOG) / 4 未使能|无轴选 / 5 轴切换 / 6 报警|越程 → 强停)
+ *            0x0049 MPG 目标被软限位钳位 (WARN, value=轴 idx)
+ *            0x004A MPG 设备状态变化 (INFO, value=0 无 1 虚拟 2 USB; M2 起用)
+ *            0x004B MPG 注入被拒 (WARN, value=轴 idx; 模式互斥/伺服未就绪)
  * CONFIG=7:  0x0001 profile 加载成功 / 0x0002 加载失败回退默认 / 0x0003 参数变更审计
  *            0x0004 参数被拒 / 0x0005 档案落盘 (0=ok, -1=fail) / 0x0006 写保护拒绝
  *            (code 定义见 param_store.h PS_EV_*)

@@ -49,6 +49,7 @@
 #include "plc_core.h"          /* P1 软 PLC: plc_core_download/get_state (0x0076/0x0079) */
 #include "periph_ai.h"         /* P1.5-1: AI 通道 (0x007C/0x007D + init) */
 #include "plc_trace.h"         /* P1.5-3: Trace (0x007F-0x0081) */
+#include "mpg.h"               /* MPG 手轮: mpg_shared_init + 档案 [mpg] 应用 */
 
 #define SMC_RPC_PORT      9527
 #define SMC_RPC_BACKLOG   8
@@ -1493,6 +1494,43 @@ static int handle_client_request(int client_fd)
         break;
     }
 
+    /* ===== MPG 手轮 (2026-12-02): 0x008F 注入 / 0x0090 配置 / 0x0091 状态 ===== */
+    case SMC_CMD_MPG_INJECT: {
+        if (req_hdr.data_len < sizeof(SmcMpgInjectReq)) {
+            res_hdr.err_code = SMC_ERR_PARAM; break;
+        }
+        SmcMpgInjectReq *req = (SmcMpgInjectReq *)payload;
+        SmcMpgInjectRes *res = (SmcMpgInjectRes *)resp_buf;
+        res->ret_code = SMC_MpgInject((char)req->axis_letter, req->delta,
+                                      req->scale_mm, (int)req->enable);
+        printf("[rpc] MpgInject %c delta=%d scale=%.4f en=%d ret=%d\n",
+               (req->axis_letter >= 'a' && req->axis_letter <= 'z')
+                   ? req->axis_letter - 32 : req->axis_letter,
+               req->delta, req->scale_mm, req->enable, res->ret_code);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcMpgInjectRes);
+        break;
+    }
+    case SMC_CMD_MPG_CONFIG: {
+        if (req_hdr.data_len < sizeof(SmcMpgConfigReq)) {
+            res_hdr.err_code = SMC_ERR_PARAM; break;
+        }
+        SmcMpgConfigReq *req = (SmcMpgConfigReq *)payload;
+        SmcMpgConfigRes *res = (SmcMpgConfigRes *)resp_buf;
+        res->ret_code = SMC_MpgConfigure((int)req->vel_mode, req->accel_fraction,
+                                         (int)req->enable);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcMpgConfigRes);
+        break;
+    }
+    case SMC_CMD_MPG_STATUS: {
+        SmcMpgStatusRes *res = (SmcMpgStatusRes *)resp_buf;
+        res->ret_code = SMC_MpgStatus(res);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcMpgStatusRes);
+        break;
+    }
+
     /* ===== 逐轴伺服使能 (2026-11-27): 0x008D 状态查询 / 0x008E sim 测试钩子 ===== */
     case SMC_CMD_GET_AXIS_STATUS: {
         /* 无 Req; Res = 掩码 + 逐轴 (状态/阶段/从站/状态字/故障码/重试次数) */
@@ -1619,6 +1657,17 @@ static int kernel_init(const char *iface)
      *    laser_ctrl_init, g_laser_cfg 全靠 BSS 零值 (各 DI/DO 位偏移全为 0)。 */
     laser_ctrl_init();
     SMC_ConfigLaserIO(0, 0, 0);   /* 仿真 / 调试档案: 启用激光状态字段输出 */
+
+    /* 6.6 MPG 手轮 (2026-12-02): sim 默认 = 档案默认 (enable=1, 位置模式,
+     *     accel_fraction=0.5, scale 0.01mm/count)。须早于 SMC_InitAndStart。 */
+    mpg_shared_init();
+    SMC_MpgConfigure(0, 0.5, 1);
+    {
+        MpgShared_t s;
+        mpg_read_current(&s);
+        s.scale_mm = 0.01;
+        mpg_commit(&s);
+    }
 
     /* 7. 启动 EtherCAT / 仿真内核 */
     if (SMC_InitAndStart(iface) != 0) {
@@ -1801,6 +1850,21 @@ static int kernel_init_hw(const char *iface)
                              (uint8_t)hw->laser_io_ao_off, (uint8_t)hw->laser_io_ao_stride,
                              NULL);
 
+    /* 11.7 MPG 手轮 (2026-12-02): 共享快照初始化 + 档案 [mpg] 应用。
+     *     须早于 RT 线程启动 (mpg_shared_init 置 epoch=1, RT 首拍对齐基线) */
+    mpg_shared_init();
+    SMC_MpgConfigure(hw->mpg_vel_mode, hw->mpg_accel_fraction, hw->mpg_enable);
+    {
+        MpgShared_t s;
+        mpg_read_current(&s);
+        s.scale_mm = hw->mpg_scale_default_mm;   /* scale=0 注入沿用档案默认 */
+        mpg_commit(&s);
+    }
+    printf("[hw] MPG: enable=%d vel_mode=%d accel_fraction=%.2f scale_default=%.4f\n",
+           hw->mpg_enable, hw->mpg_vel_mode, hw->mpg_accel_fraction,
+           hw->mpg_scale_default_mm);
+    /* M2: hw->mpg_usb_enable=1 时由 mpg_usb.c 起 hidraw 轮询线程 (硬件到货后交付) */
+
     /* 11.6b P1.5-1 (2026-09-14): 外围 AI 通道 (默认未配置, count=0 跳过) */
     if (hw->periph_ai_count > 0 && hw->periph_ai_slave >= 0) {
         SMC_ConfigPeriphAi(hw->periph_ai_slave, hw->periph_ai_off,
@@ -1824,20 +1888,7 @@ static int kernel_init_hw(const char *iface)
      *     供 RPC 0x008C 诊断查询; 换站 = 改档案重启进程, 代码零改动。
      *     诊断来源为伺服仿真输入或 GL10 实机采样，映射结果供查询。
      *     kernel_init (非 hw 路径) 不 apply → 表保持零初始化 = 全 UNCONFIGURED */
-    {
-        LimitSrcCfg_t lmt[AXIS_NUM][2];
-        memset(lmt, 0, sizeof(lmt));
-        for (int i = 0; i < hw->axis_count && i < AXIS_NUM; i++) {
-            for (int d = 0; d < 2; d++) {
-                if (!hw->limit_src_cfg[i][d]) continue;   /* 解析后 ∈ {0, 0x7} */
-                lmt[i][d].configured  = 1;
-                lmt[i][d].slave       = hw->limit_src_slave[i][d];
-                lmt[i][d].input       = hw->limit_src_input[i][d];
-                lmt[i][d].active_high = hw->limit_src_level[i][d];
-            }
-        }
-        limit_map_set_runtime((const LimitSrcCfg_t (*)[AXIS_NUM][2])lmt);
-    }
+    if (param_store_apply_limits() != 0) return -1;
 
     /* 11.9 激光 I/O 站号 (2026-11-27): 实机未接入激光 I/O 端子, 保持 -1 = 未配置 —
      *    互锁链明确不启用, 待接入后经 RPC 0x0050 配置。

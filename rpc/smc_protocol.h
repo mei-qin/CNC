@@ -238,6 +238,9 @@ typedef enum {
     /* ---- 逐轴伺服使能 (2026-11-27) ---- */
     SMC_CMD_GET_AXIS_STATUS          = 0x008D, /* 逐轴伺服状态查询 (就绪/锁存掩码 + 状态字 + 故障码) */
     SMC_CMD_SERVO_TEST_HOOK          = 0x008E, /* sim-only: 轴故障置/清、模拟 wkc 丢失/恢复 */
+    SMC_CMD_MPG_INJECT               = 0x008F, /* 手轮注入: 累计计数 += delta (虚拟手轮/实机同开) */
+    SMC_CMD_MPG_CONFIG               = 0x0090, /* 手轮配置: 速度模式/加速度分数/软使能 */
+    SMC_CMD_MPG_STATUS               = 0x0091, /* 手轮状态: 快照 + RT 规划器 best-effort */
 } SmcCmdType;
 
 /* ============================================================
@@ -480,6 +483,9 @@ typedef struct {
                                             *        UI 调用 SMC_SetOptionalStopEnable 才生效) */
 #define SMC_MODE_BLOCK_SKIP_VERIFY 0x0008  /* bit3: 跳步验证 (v1 预留位, / 跳步号校验, 不影响 RT) */
 #define SMC_MODE_OVERRIDE_PERSIST  0x0010  /* bit4: M30/M2 程序结束时不重置 override 旋钮 (默认重置) */
+#define SMC_MODE_MPG_ACTIVE        0x0020  /* bit5: MPG 手轮追目标规划器活动 (RT 快照发布时按
+                                            * g_interpolator.mpg_active 或入, 不写 mode_flags 全局,
+                                            * 避免与 SMC_SetOverride 并发写竞争) */
 /* bit5..15 预留 */
 
 /* SMC_SET_OVERRIDE (0x0034): mask/value 模式修改倍率 + 模式
@@ -1352,6 +1358,55 @@ typedef struct {
     uint16_t reserved;     /* 必须 0 */
 } SmcServoTestHookReq;     /* pack(1) 8B */
 typedef struct { int32_t ret_code; } SmcServoTestHookRes;
+
+/* ============================================================
+ * MPG 手轮 (0x008F-0x0091), 2026-12-02
+ * 设备无关共享快照 (inc/mpg.h) + RT 追目标规划器 (ecat_core.c rt_mpg_step)。
+ * 0x008F 虚拟手轮注入在实机也开放 — 闸门与 JOG_START 完全相同。
+ * ============================================================ */
+/* SMC_MPG_INJECT (0x008F): counts[axis] += delta (每轴独立累计, LinuxCNC 式)
+ * enable=0: 只发布软使能关闭 → RT 受控减速停 (闸门 0x0048 value=4), 计数吞掉
+ * ret_code: 0=ok, -1=轴未知/参数非法, -3=闸门拒绝 (Homing/SafeLift/程序运行/
+ *           JOG 活动 → 事件 0x004B; 伺服未就绪 → smc_reject_servo 0x0046) */
+typedef struct {
+    uint8_t axis_letter;   /* 'X'..'B' (按轴字母, 大小写不敏感) */
+    uint8_t enable;        /* 1=发布并使能 0=仅发布 enabled=0 (减速停) */
+    uint8_t _pad[2];
+    int32_t delta;         /* 本拍注入的计数增量 (可为负; 0=仅刷新轴选/使能) */
+    double  scale_mm;      /* 每计数位移 mm/count (>0); 0/负 = 沿用当前值 */
+} SmcMpgInjectReq;
+typedef struct { int32_t ret_code; } SmcMpgInjectRes;
+
+/* SMC_MPG_CONFIG (0x0090): vel_mode / accel_fraction / 软使能
+ * ret_code: 0=ok, -1=参数越界 (vel_mode∉{0,1}, accel_fraction∉[0.05,1.0]) */
+typedef struct {
+    uint8_t vel_mode;      /* 0=位置模式 (计数=位移) 1=速度模式 (限积压) */
+    uint8_t enable;        /* 1=发布软使能 0=关闭 (减速停) */
+    uint8_t _pad[2];
+    double  accel_fraction;/* [0.05,1.0] × max_acc 作为规划加速度 */
+} SmcMpgConfigReq;
+typedef struct { int32_t ret_code; } SmcMpgConfigRes;
+
+/* SMC_MPG_STATUS (0x0091): 共享快照 (互斥读) + RT 规划器状态 (best-effort)
+ * moving_axis / vel_n / target_pos 来自 RT 单写者字段, 允许瞬间撕裂 */
+typedef struct { uint32_t reserved; } SmcMpgStatusReq;
+typedef struct {
+    int32_t  ret_code;
+    uint8_t  active_axis;  /* 共享快照: 0=无轴选, 否则轴字母 */
+    uint8_t  enabled;      /* 共享快照: 软使能 */
+    uint8_t  vel_mode;     /* 共享快照: 0 位置 1 速度 */
+    uint8_t  device_state; /* MPG_DEV_*: 0 无 1 虚拟 2 USB */
+    int8_t   moving_axis;  /* RT: 规划器驱动轴下标 (-1=空闲) */
+    uint8_t  moving;       /* RT: 规划器活动 (snapshot mode_flags bit5 同源) */
+    uint8_t  _pad[2];
+    int32_t  vel_n;        /* RT: 周期速度 (单位 dv, 带符号; 诊断用) */
+    uint32_t epoch;        /* 共享快照: 设备代际 */
+    double   scale_mm;     /* 共享快照: 每计数位移 */
+    double   accel_fraction;/* RT 生效值 (clamp 后) */
+    double   target_pos;   /* RT: 规划目标 (机械绝对 mm) */
+    double   vel_mm_s;     /* RT: 推导速度 = vel_n × dv × 1000 */
+    int32_t  counts[AXIS_NUM]; /* 共享快照: 每轴独立累计计数 */
+} SmcMpgStatusRes;
 
 #pragma pack(pop)
 
