@@ -158,6 +158,15 @@ static void ps_default_profile(MachineProfile_t *p)
     p->mpg_accel_fraction = 0.5;
     p->mpg_scale_default_mm = 0.01;
     p->mpg_usb_enable = 0;
+
+    /* 参考点 (2026-12-03): 默认上电锚定 + 未标定。必须显式写 — memset 的 0 会被
+     * 当成"绝对式已标定且零位为 0"。 */
+    for (int i = 0; i < AXIS_NUM; i++) {
+        p->ax[i].ref_type = 0;
+        p->ax[i].gs_enable_tol = -1;
+        p->ax[i].ref_offset[0] = PS_TODO_I;
+        p->ax[i].ref_offset[1] = PS_TODO_I;
+    }
 }
 
 /* =====================================================================
@@ -184,6 +193,7 @@ static const PsAxisField_t g_axis_fields[] = {
     {"soft_limit_pos",       offsetof(ProfileAxis_t, sl_pos),          1},
     {"rot_wrap_enable",      offsetof(ProfileAxis_t, rot_wrap_enable), 0},
     {"gantry_tol_pulse",     offsetof(ProfileAxis_t, gs_tol_pulse),    0},
+    {"gantry_enable_tol_pulse", offsetof(ProfileAxis_t, gs_enable_tol), 0},
     {"gantry_max_err_pulse", offsetof(ProfileAxis_t, gs_max_err_pulse),0},
     {"gantry_err_time_ms",   offsetof(ProfileAxis_t, gs_err_time_ms),  0},
     {"homing_enable",        offsetof(ProfileAxis_t, hm_enable),       0},
@@ -191,6 +201,9 @@ static const PsAxisField_t g_axis_fields[] = {
     {"homing_direction",     offsetof(ProfileAxis_t, hm_direction),    0},
     {"homing_timeout_ms",    offsetof(ProfileAxis_t, hm_timeout_ms),   0},
     {"homing_speed",         offsetof(ProfileAxis_t, hm_speed),        1},
+    {"ref_type",             offsetof(ProfileAxis_t, ref_type),        0},
+    {"ref_offset_0",         offsetof(ProfileAxis_t, ref_offset[0]),   0},
+    {"ref_offset_1",         offsetof(ProfileAxis_t, ref_offset[1]),   0},
 };
 
 /* 轴字母 → 档案下标 (axis_order 顺序); 找不到返回 -1 */
@@ -267,6 +280,18 @@ static int ps_parse_axis_line(MachineProfile_t *p, char axis_letter,
     for (size_t f = 0; f < sizeof(g_axis_fields) / sizeof(g_axis_fields[0]); f++) {
         if (strcmp(key, g_axis_fields[f].key) != 0) continue;
         void *field = (char *)&p->ax[ai] + g_axis_fields[f].offset;
+        /* Bad reference data must never become a floating axis or a zero offset. */
+        if (strncmp(key, "ref_", 4) == 0 || !strcmp(key,"gantry_enable_tol_pulse")) {
+            long v;
+            if (ps_parse_int_strict(val, &v) != 0 || v < INT32_MIN || v > INT32_MAX ||
+                (!strcmp(key,"gantry_enable_tol_pulse") && v<0) ||
+                (!strcmp(key, "ref_type") && v != 0 && v != 1)) {
+                fprintf(stderr, "[param_store] line %d: invalid %s=%s\n", lineno, key, val);
+                return -1;
+            }
+            *(int *)field = (int)v;
+            return 0;
+        }
         if (g_axis_fields[f].is_double)
             *(double *)field = strtod(val, NULL);
         else
@@ -681,8 +706,10 @@ static int ps_parse_file(MachineProfile_t *p, FILE *fp)
     for (int i = 0; i < p->axis_count && i < AXIS_NUM; i++) {
         for (int d = 0; d < 2; d++) {
             int m = p->limit_src_cfg[i][d];
-            if (p->limit_stop_distance[i][d] && (m != 7 || !limit_is_gl10(p->limit_src_input[i][d]))) {
-                printf("[param_store] stop_distance requires a complete GL10 source for %s %s\n",
+            /* stop_distance 武装越程保护, 来源可以是 GL10 耦合器或伺服 0x60FD (di/nl/pl),
+             * 但三元组必须完整; 来源站类型的校验在 overtravel_init (按轴拓扑)。 */
+            if (p->limit_stop_distance[i][d] && m != 7) {
+                printf("[param_store] stop_distance requires a complete limit source for %s %s\n",
                        p->axis_order[i], d ? "negative" : "positive");
                 return -1;
             }
@@ -718,7 +745,10 @@ static void ps_write_axis_block(FILE *fp, const MachineProfile_t *p, int i)
     fprintf(fp, "soft_limit_enable=%d\n",    a->sl_enable);
     fprintf(fp, "soft_limit_neg=%.6f\n",     a->sl_neg);
     fprintf(fp, "soft_limit_pos=%.6f\n",     a->sl_pos);
+    fprintf(fp, "rot_wrap_enable=%d\n",      a->rot_wrap_enable);
     fprintf(fp, "gantry_tol_pulse=%d\n",     a->gs_tol_pulse);
+    if(a->gs_enable_tol>=0)
+        fprintf(fp,"gantry_enable_tol_pulse=%d\n",a->gs_enable_tol);
     fprintf(fp, "gantry_max_err_pulse=%d\n", a->gs_max_err_pulse);
     fprintf(fp, "gantry_err_time_ms=%d\n",   a->gs_err_time_ms);
     fprintf(fp, "homing_enable=%d\n",        a->hm_enable);
@@ -726,6 +756,11 @@ static void ps_write_axis_block(FILE *fp, const MachineProfile_t *p, int i)
     fprintf(fp, "homing_direction=%d\n",     a->hm_direction);
     fprintf(fp, "homing_timeout_ms=%d\n",    a->hm_timeout_ms);
     fprintf(fp, "homing_speed=%.6f\n",       a->hm_speed);
+    fprintf(fp, "ref_type=%d\n",             a->ref_type);
+    if (a->ref_offset[0] != PS_TODO_I)
+        fprintf(fp, "ref_offset_0=%d\n",     a->ref_offset[0]);
+    if (a->ref_offset[1] != PS_TODO_I)
+        fprintf(fp, "ref_offset_1=%d\n",     a->ref_offset[1]);
     fprintf(fp, "\n");
 }
 
@@ -860,13 +895,13 @@ static int ps_save_locked(const MachineProfile_t *p)
     fprintf(fp, "usb_enable=%d\n",       p->mpg_usb_enable);
     fprintf(fp, "\n");
 
-    if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
+    if (ferror(fp) || fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
         printf("[param_store] flush/fsync %s 失败\n", tmp);
         fclose(fp);
         unlink(tmp);
         return -2;
     }
-    fclose(fp);
+    if (fclose(fp) != 0) { unlink(tmp); return -2; }
 
     if (rename(tmp, path) != 0) {
         printf("[param_store] rename %s→%s 失败: %s\n", tmp, path, strerror(errno));
@@ -997,6 +1032,10 @@ int param_store_check(void)
             printf("[hw][A?] 软限位未填: %s\n", p->axis_order[i]);
             fatal = 1;
         }
+        /* B 级: 绝对式轴没有软限位就无法做上电行程校验 → 上电后不建立参考 */
+        if (a->ref_type == 1 && !a->sl_enable)
+            printf("[hw][B?] 绝对式轴未启用软限位: %s (无法做上电校验, 不会建立参考)\n",
+                   p->axis_order[i]);
         /* B 级: 动力学 */
         if (a->max_speed == PS_TODO_D)
             printf("[hw][B?] 动力学未填: %s (apply 跳过, 用系统保守默认)\n",
@@ -1358,4 +1397,38 @@ void param_store_notify_mpg(int vel_mode, double accel_fraction)
     snprintf(msg, sizeof(msg), "mpg: vel_mode=%d accel_fraction=%.2f",
              vel_mode, accel_fraction);
     EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE, vel_mode, msg);
+}
+
+/* 参考点 (2026-12-03): SMC_SetReference 钩子 — 生效零位 (每从站) 写入即存 + 审计 */
+int param_store_notify_reference(char axis_letter, int off0, int off1)
+{
+    pthread_mutex_lock(&g_ps_mutex);
+    if (!g_profile.loaded) { pthread_mutex_unlock(&g_ps_mutex); return -3; }
+    int ai = ps_find_axis(&g_profile, axis_letter);
+    if (ai < 0) { pthread_mutex_unlock(&g_ps_mutex); return -3; }
+    ProfileAxis_t *a = &g_profile.ax[ai];
+    if (a->ref_offset[0] == off0 && a->ref_offset[1] == off1) {
+        pthread_mutex_unlock(&g_ps_mutex);
+        return 0;
+    }
+    char name[8];
+    strncpy(name, g_profile.axis_order[ai], sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    int old0 = a->ref_offset[0], old1 = a->ref_offset[1];
+    a->ref_offset[0] = off0;
+    a->ref_offset[1] = off1;
+    int rc = ps_commit_change();
+    if (rc != 0) {
+        a->ref_offset[0] = old0;
+        a->ref_offset[1] = old1;
+        pthread_mutex_unlock(&g_ps_mutex);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_ps_mutex);
+
+    char msg[SMC_EVENT_MSG_LEN];
+    snprintf(msg, sizeof(msg), "reference %s: offset %d/%d -> %d/%d",
+             name, old0, old1, off0, off1);
+    EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE, ai, msg);
+    return rc;   /* 0=已存; -1=sim 拒绝 (影子已更新); -2=I/O 失败 */
 }

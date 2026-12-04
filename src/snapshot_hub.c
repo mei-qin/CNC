@@ -181,6 +181,16 @@ void SnapshotHub_Publish(uint32_t cycle)
      * (那是 SMC_SetOverride 的非实时写域, RT 直写会竞争) */
     if (p->mpg_moving) p->mode_flags |= (int32_t)SMC_MODE_MPG_ACTIVE;
 
+    /* v7: 参考点 — 逐轴 G53 是否已建立 (非 RT 置位, relaxed 读: 最终一致) */
+    uint32_t ref_mask = 0;
+    for (int i = 0; i < AXIS_NUM; i++) {
+        p->axis_ref_type[i] = (uint8_t)g_axis[i].ref_type;
+        p->axis_referenced[i] = (g_axis[i].slave_count > 0
+                                 && atomic_load_explicit(&g_axis[i].referenced,
+                                                         memory_order_relaxed)) ? 1u : 0u;
+        if (p->axis_referenced[i]) ref_mask |= (1u << i);
+    }
+
     /* flags 位图聚合 (SDK 端做 RUN/HOLD/ALARM 语义聚合更方便) */
     uint32_t fl = 0;
     if (p->sys_alarm_state)                  fl |= SMC_SNAP_FLAG_ALARM;
@@ -195,6 +205,10 @@ void SnapshotHub_Publish(uint32_t cycle)
     }
     /* v5: 有轴故障锁存或总线故障锁存 (不等于系统报警: 上电期轴故障不置 g_sys_alarm_state) */
     if (p->servo_latched_mask != 0 || p->bus_fault) fl |= SMC_SNAP_FLAG_SERVO_FAULT;
+    /* v7: 有已配置轴未建立参考 (上电 RT 首周期前各轴均为 0, 此时 servo_config_mask 也为 0) */
+    if (p->servo_config_mask != 0
+        && (ref_mask & p->servo_config_mask) != p->servo_config_mask)
+        fl |= SMC_SNAP_FLAG_UNREFERENCED;
     p->flags = fl;
 
     /* payload 内 snapshot_seq = 写完成后的稳定 seq (s+2) */

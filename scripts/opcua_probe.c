@@ -739,6 +739,24 @@ int main(int argc, char *argv[])
         if (out) UA_Array_delete(out, out_sz, &UA_TYPES[UA_TYPES_VARIANT]);
         snprintf(buf, sizeof(buf), "ret=%d sc=%s", hv3, UA_StatusCode_name(sc7));
         check(hv3 >= 0, "Call CNC.Home.Order(\"BC\") -> bool", buf);
+
+        /* 参考点 (2026-12-03): 快照 v7 镜像 — 无档案 sim 全轴为上电锚定型, 上电即已建立参考 */
+        {
+            UA_Variant rv;
+            UA_Variant_init(&rv);
+            UA_StatusCode scr = read_variant(client, "CNC.Home.ReferencedMask", &rv);
+            int okm = (scr == UA_STATUSCODE_GOOD
+                       && UA_Variant_hasScalarType(&rv, &UA_TYPES[UA_TYPES_UINT32]));
+            UA_UInt32 refmask = okm ? *(UA_UInt32 *)rv.data : 0;
+            UA_Variant_clear(&rv);
+            snprintf(buf, sizeof(buf), "mask=0x%X", refmask);
+            check(okm && refmask == 0x1Fu, "Read CNC.Home.ReferencedMask == 0x1F (legacy sim)", buf);
+
+            UA_Boolean xr = false;
+            int okr = (read_bool(client, "CNC.Axis.X.Referenced", &xr) == 0);
+            snprintf(buf, sizeof(buf), "referenced=%d", (int)xr);
+            check(okr && xr, "Read CNC.Axis.X.Referenced == true", buf);
+        }
     }
 
     /* ---- 10. CNC.Config 配置面 (契约 §10) ----
@@ -787,6 +805,21 @@ int main(int argc, char *argv[])
             check(cok == 0 && rc == -2, "SetPlannerParams write-protected -> -2", buf);
         }
 
+        /* 10-2b. (2026-12-03) Home.SetReference 改档案 + 重定义 G53, 同受写保护 → -2 */
+        {
+            int32_t rcr = 99;
+            UA_Variant in[2];
+            UA_String axis = UA_STRING((char *)"X");
+            UA_Double pos = 0.0;
+            UA_Variant_setScalarCopy(&in[0], &axis, &UA_TYPES[UA_TYPES_STRING]);
+            UA_Variant_setScalarCopy(&in[1], &pos, &UA_TYPES[UA_TYPES_DOUBLE]);
+            int cok = call_method_int32(client, "CNC.Home", "CNC.Home.SetReference",
+                                        2, in, &rcr);
+            UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
+            snprintf(buf, sizeof(buf), "rc=%d (expect -2)", rcr);
+            check(cok == 0 && rcr == -2, "Home.SetReference write-protected -> -2", buf);
+        }
+
         /* 10-3. 解锁: WriteProtect=false (Boolean 写, ds_write 按 kind 分派) */
         {
             UA_StatusCode scw = write_bool(client, "CNC.Config.WriteProtect", 0);
@@ -799,6 +832,22 @@ int main(int argc, char *argv[])
                      UA_StatusCode_name(scw), (int)back);
             check(scw == UA_STATUSCODE_GOOD && !back,
                   "Write CNC.Config.WriteProtect=false", buf);
+        }
+
+        /* 10-3b. (2026-12-03) 解锁后: 无档案 sim 的 X 是上电锚定型 → SetReference → -6
+         * (非绝对式轴, 坐标不动; 标定路径由 scripts/verify_reference.py 覆盖) */
+        {
+            int32_t rcr = 99;
+            UA_Variant in[2];
+            UA_String axis = UA_STRING((char *)"X");
+            UA_Double pos = 0.0;
+            UA_Variant_setScalarCopy(&in[0], &axis, &UA_TYPES[UA_TYPES_STRING]);
+            UA_Variant_setScalarCopy(&in[1], &pos, &UA_TYPES[UA_TYPES_DOUBLE]);
+            int cok = call_method_int32(client, "CNC.Home", "CNC.Home.SetReference",
+                                        2, in, &rcr);
+            UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
+            snprintf(buf, sizeof(buf), "rc=%d (expect -6: power-up anchored axis)", rcr);
+            check(cok == 0 && rcr == -6, "Home.SetReference on legacy axis -> -6", buf);
         }
 
         /* 10-4. SetAxisDynamics(X, 0, 60, 200, 200, 0) → 0 + 回读 60 */

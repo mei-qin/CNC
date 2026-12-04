@@ -41,6 +41,14 @@ typedef uint16_t uint16;
 #define PDO_FOLLOW_BYTE1 7
 #define PDO_FOLLOW_BYTE2 8
 #define PDO_FOLLOW_BYTE3 9
+/* 0x60FD 数字输入字 (32位, 小端): 仅当限位来源用到 di/nl/pl 时才追加映射到 0x1A00 第 4 项,
+ * 未映射的从站 Ibytes=10 — 读字节 10-13 会越界到邻站, 读取前必须核对 Ibytes。 */
+#define PDO_LIMIT_WORD_BYTE0 10
+#define PDO_LIMIT_WORD_BYTE1 11
+#define PDO_LIMIT_WORD_BYTE2 12
+#define PDO_LIMIT_WORD_BYTE3 13
+#define PDO_SERVO_INPUT_BYTES_LIMIT 14
+extern _Atomic int g_servo_pdo_has_limit_word;  /* 1 = 本次 bring-up 已把 0x60FD 映射进伺服 TxPDO */
 
 // 补全所有未定义的对象字典标识符
 #define OD6060_MODE_OF_OPERATION 0x6060  // 操作模式
@@ -189,13 +197,43 @@ typedef struct {
     //                    物理含义: 驱动器编码器零点 ↔ G53 机械原点的固定偏移
     //   homing_shift[s]: 运行时变量, 每次 homing 后改 (Non-RT 写)
     //                    物理含义: 本次回零引入的偏移量 = cur_pulse - home_offset
-    //   公式: phys_pulse = logical_pulse + home_offset[s] + homing_shift[s]
+    //   公式: phys_pulse = logical_pulse + home_offset[s] + homing_shift[s] + (s ? standby_trim : 0)
     //   数学等价 v1 (改 home_offset), 但 home_offset 严格常量化消除 RT/Non-RT race
     int32_t home_offset[MAX_SLAVES_PER_AXIS];  // v2: 安装时常量 (首周期锚定, 之后 RT 只读)
     int32_t homing_shift[MAX_SLAVES_PER_AXIS]; // v2 NEW: homing 后偏移 (初始 0)
     // v2: 首周期锚定完成标志. 0=未锚定 (RT 首周期前), 1=已锚定.
     //   Non-RT (SMC_HomeAxis 等) 入口检查此标志, 防止抢跑读到 home_offset=0 旧值.
     _Atomic int home_offset_anchored;          // v2 NEW: 首周期锚定完成标志 (atomic)
+    // 参考点 (2026-12-03): ref_type 0=上电锚定 (现状) 1=绝对式 (档案存编码器零位)。
+    //   ref_type/ref_calibrated/ref_offset 初始化期由 Non-RT 写 (SMC_ConfigAxisReference), RT 只读。
+    //   referenced: 1 = 该轴 G53 已建立 (软限位生效与程序门控的依据)。上电锚定型由 RT
+    //     首周期置 1; 绝对式由 Non-RT 上电校验 (SMC_ReferenceValidateAll) 或 SetReference 收尾置 1。
+    //   ref_powerup_pos: RT 首周期发布的实测位置 (由 home_offset_anchored 的 release/acquire 定序)。
+    int      ref_type;
+    _Atomic int ref_calibrated;
+    int32_t  ref_offset[MAX_SLAVES_PER_AXIS];
+    _Atomic int referenced;
+    double   ref_powerup_pos;
+    // 双驱轴上电瞬间 (RT 首周期, 使能前) 的主从逻辑偏差 (脉冲) = 相对标定时的倾斜变化量。
+    // 使能后从驱伺服会把倾斜收掉, 所以上电校验只认这个采样值。单驱轴恒 0。
+    int64_t  ref_powerup_tilt;
+    _Atomic int64_t pair_skew; /* one coherent RT sample; INT64_MAX when unavailable */
+    int32_t enable_hold[MAX_SLAVES_PER_AXIS];
+    int pair_limit_configured;
+    int32_t pair_limit;
+    _Atomic int32_t standby_trim; /* RT only: retain the accepted secondary displacement.
+                            Never subtract this from measured skew or persist it. */
+    _Atomic int position_blocked;
+    double recovery_origin; /* bounded manual jog, captured before request publication */
+    // SMC_SetReference 请求: Non-RT 先写 ref_set_pos, 再 release 写 ref_set_req=1;
+    //   RT 认领为 4 → 2=完成 / 3=拒绝。完成后 ref_set_result[s] = 生效零位
+    //   (home_offset[s] + homing_shift[s])。
+    _Atomic int ref_set_req;
+    double   ref_set_pos;
+    int32_t  ref_set_result[MAX_SLAVES_PER_AXIS];
+    // 软限位 RT 后备检查的边沿状态 (RT 单写者): 上周期是否在界外 / 是否已越过"开始生效"那一周期
+    uint8_t  sl_outside;
+    uint8_t  sl_armed;
     double current_cmd_pos; // 当前命令位置（以工程单位表示，用于UI/控制）
     double pulse_per_unit; // 脉冲/单位（如 脉冲/mm 或 脉冲/度），用于位置/速度换算
 
@@ -248,6 +286,63 @@ typedef struct {
 
 } AxisCtrl_t;
 
+// 软限位是否生效 (2026-12-03): 已使能 且 该轴 G53 已建立参考。未建立参考的轴 G53 无物理意义,
+// 软限位不参与任何检查/钳位 (入队检查、点动/手轮钳位、越程退让、RT 后备检查统一走这里)。
+/* @Context: RT and configuration. Reject travel that would cross a signed
+ * PDO boundary. No motor turn count can be inferred from a wrapped word. */
+static inline int axis_interval_fits(double lo, double hi, int64_t offset)
+{
+    return lo<hi && lo>=INT32_MIN && hi<=INT32_MAX &&
+           lo+offset>=INT32_MIN && hi+offset<=INT32_MAX;
+}
+
+static inline int axis_span_fits(const AxisCtrl_t *a, int64_t offset)
+{
+    return !a->enable_soft_limit ||
+           axis_interval_fits(a->soft_limit_neg*a->pulse_per_unit,
+                              a->soft_limit_pos*a->pulse_per_unit,offset);
+}
+
+static inline int axis_skew_limit(const AxisCtrl_t *a, int tol)
+{
+    if(tol<=0 && a->ref_type==0) tol=a->sync_tolerance_pulse;
+    if(a->pair_limit_configured && a->pair_limit<tol) tol=a->pair_limit;
+    if(a->enable_sync_alarm && a->sync_tolerance_pulse<tol) tol=a->sync_tolerance_pulse;
+    if(a->enable_sync_alarm && a->sync_max_err_pulse<tol) tol=a->sync_max_err_pulse;
+    return tol>0?tol:0;
+}
+
+/* @Context: shared planner/RT. The usable interval is the intersection
+ * of both sides' travel in the master's coordinate system. */
+static inline double axis_lower(const AxisCtrl_t *a)
+{
+    int32_t t=atomic_load_explicit(&a->standby_trim,memory_order_relaxed);
+    return a->soft_limit_neg-(t<0?t/a->pulse_per_unit:0.0);
+}
+static inline double axis_upper(const AxisCtrl_t *a)
+{
+    int32_t t=atomic_load_explicit(&a->standby_trim,memory_order_relaxed);
+    return a->soft_limit_pos-(t>0?t/a->pulse_per_unit:0.0);
+}
+
+/* @Context: shared RT/non-RT reference policy. */
+static inline int axis_needs_reference(const AxisCtrl_t *a)
+{
+    return a->ref_type == 1 && !atomic_load_explicit(&a->referenced, memory_order_acquire);
+}
+
+static inline double axis_recovery_speed(const AxisCtrl_t *a)
+{
+    double cap = a->max_speed * 0.05;
+    return cap < 1.0 ? cap : 1.0;
+}
+
+static inline int axis_sl_active(const AxisCtrl_t *ax)
+{
+    return ax->enable_soft_limit &&
+           atomic_load_explicit(&ax->referenced, memory_order_relaxed);
+}
+
 /************************ 规划器全局参数 ************************/
 typedef struct {
     double corner_tolerance;      // G64 拐角容差 (mm)
@@ -290,13 +385,9 @@ typedef struct {
     int    direction;           // +1 / -1 (method 1-19 寻零方向)
     int    timeout_ms;          // 默认 10000
     int    home_switch_pdo_bit; // method 1-19 DI bit 偏移 (v2 用)
-    // B2 (2026-07-23): 双驱龙门 pre-align 锚定前预对中
-    // 仅对 slave_count==2 双驱轴生效; 单驱轴天然跳过
-    // 触发条件: |p_master - p_slave| > tol_pulse 时, 先走 CSP 临时对中运动到 (p_m+p_s)/2
-    // 解决痛点: method 35 软件法把当前位置标为零, 若主从存在静态机械差, 该差会被永久
-    //          固化到 homing_shift, 导致龙门梁"先天歪斜" + gantry_sync 误报 + 机械应力
-    int32_t gantry_align_tol_pulse;    // 0=跳过 pre-align (默认); >0=触发阈值 (单位:脉冲)
-    int    gantry_align_timeout_ms;    // 默认 3000; pre-align 超时则 state=FAULT + event 0x000D
+    // 使能、重新使能和回零前检查偏差。普通回零不重新校正机械对齐。
+    _Atomic int32_t gantry_align_tol_pulse;
+    int gantry_align_timeout_ms;         // 仅保留旧配置接口兼容性
 } HomingAxisCfg_t;
 
 typedef struct {
@@ -426,7 +517,7 @@ typedef struct{
     //   RT acquire 读后清. 其余字段 RT 单写者.
     _Atomic int safe_lift_pending_req;  // SMC_SafeLiftZ 触发, RT IDLE→PENDING 消费
     _Atomic int safe_lift_cancel_req;   // SMC_CancelSafeLiftZ 触发, RT 消费 (仅 PENDING/DONE 有效)
-    int     safe_lift_state;            // 0/1/2/3
+    int     safe_lift_state;            // 0/1/2/3; 4=blocked (reset required)
     int     safe_lift_source;           // SOURCE_DRIVE / SOURCE_MANUAL (EventLogger 区分)
     double  safe_lift_start_z;          // PENDING→RUNNING 时锚定, 进度查询用
     double  safe_lift_pulse_step;       // PENDING→RUNNING 时预计算 = lift_speed × ppu / 1000

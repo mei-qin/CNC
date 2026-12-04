@@ -116,6 +116,12 @@ int sim_drive_clear_fault(int axis_idx, int slave_subidx);
  * alpha 必须在 (0, 1) 范围内, 否则返回 -1 */
 int sim_drive_config_alpha(int axis_idx, double alpha);
 
+/* @Context: Non-RealTime Background Thread (SMC_InitAndStart sim 分支, RT 线程启动前)
+ * 设置 motor 的初始编码器计数 — 模拟绝对式编码器断电重启后"轴停在别处"
+ * (环境变量 SIM_BOOT_ENCODER, 2026-12-03)。RT 启动后勿调。
+ * 返回 0=成功, -1=参数越界 */
+int sim_drive_set_boot_pos(int axis_idx, int slave_subidx, int32_t pos);
+
 /* @Context: Non-RealTime Background Thread (RPC 线程)
  * @Thread-Safety: 直接给 motor[1].pos 加 offset (一次性写入, RT 下一周期消费).
  *   B2 (2026-07-23) 模拟双驱龙门轴主从机械静态差. 用于 pre-align 算法 sim 验证.

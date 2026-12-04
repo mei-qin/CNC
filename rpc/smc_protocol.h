@@ -164,7 +164,7 @@ typedef enum {
     SMC_CMD_EMERGENCY_STOP           = 0x0062,  /* 软急停一站式触发 (原子序列) */
 
     /* --- Gantry Pre-Align 0x0063 (B2, 2026-07-23) --- */
-    SMC_CMD_CONFIG_GANTRY_ALIGN      = 0x0063,  /* 配置双驱龙门轴 pre-align 锚定前预对中 */
+    SMC_CMD_CONFIG_GANTRY_ALIGN      = 0x0063,  /* 双驱使能与回零偏差检查 */
 
     /* --- Gantry Mock 0x0064 (B2 sim-only, 测试用) --- */
     SMC_CMD_INJECT_GANTRY_OFFSET     = 0x0064,  /* sim 模式注入主从静态差 (验证 pre-align) */
@@ -241,6 +241,11 @@ typedef enum {
     SMC_CMD_MPG_INJECT               = 0x008F, /* 手轮注入: 累计计数 += delta (虚拟手轮/实机同开) */
     SMC_CMD_MPG_CONFIG               = 0x0090, /* 手轮配置: 速度模式/加速度分数/软使能 */
     SMC_CMD_MPG_STATUS               = 0x0091, /* 手轮状态: 快照 + RT 规划器 best-effort */
+
+    /* ---- 参考点: 绝对式编码器轴的 G53 建立 (2026-12-03) ---- */
+    SMC_CMD_SET_REFERENCE            = 0x0092, /* 告诉系统该轴当前的 G53 坐标 (标定 / 参考丢失后重新采纳) */
+    SMC_CMD_GET_REFERENCE            = 0x0093, /* 逐轴参考点状态查询 */
+    SMC_CMD_SIM_FORCE_SOFT_LIMIT     = 0x0094, /* sim-only: 绕过静止闸门直接改软限位 (验证 RT 后备检查) */
 } SmcCmdType;
 
 /* ============================================================
@@ -1294,9 +1299,9 @@ typedef struct {
     int32_t ret_code;   /* 恒 0=已触发 (急停不可拒) */
 } SmcEmergencyStopRes;
 
-/* SMC_CONFIG_GANTRY_ALIGN (0x0063) — B2 (2026-07-23) 双驱龙门 pre-align 配置 */
+/* SMC_CONFIG_GANTRY_ALIGN (0x0063) — 双驱龙门偏差检查 */
 /* 配置时序: SMC_InitAndStart 之前 (与 SMC_CONFIG_HOMING_AXIS 同语义) */
-/* 仅对 slave_count==2 双驱轴生效; 触发阈值 tol_pulse=0 表示跳过 pre-align */
+/* 仅对双驱轴生效。超差拒绝使能或回零，不执行对中。timeout_ms 保留兼容。 */
 typedef struct {
     uint8_t z_letter;          /* 轴字母 */
     uint8_t _pad[3];
@@ -1407,6 +1412,56 @@ typedef struct {
     double   vel_mm_s;     /* RT: 推导速度 = vel_n × dv × 1000 */
     int32_t  counts[AXIS_NUM]; /* 共享快照: 每轴独立累计计数 */
 } SmcMpgStatusRes;
+
+/* ============================================================
+ * 参考点 (0x0092-0x0093), 2026-12-03
+ * 绝对式编码器轴的 G53 建立: "告诉系统这个轴在哪" (标定 / 参考丢失后重新采纳)。
+ * 仅档案 ref_type=1 的轴可用; 0 型轴 (上电锚定) 用 SET_ORIGIN_HERE 设工件零点。
+ * ============================================================ */
+/* SMC_SET_REFERENCE (0x0092): g53_pos = 该轴当前的 G53 坐标, 0 即"当前位置设为 G53 零点"。
+ * RT 周期内完成重标 (指令脉冲不变), 生效零位写入档案, 该轴置为已建立参考。
+ * ret_code: 0=成功, -1=前置条件不满足 (运行中/冲突/报警/越程/未锚定),
+ *           -3=RT 拒绝 (轴忙), -4=给定位置非法或在该轴软限位外,
+ *           -5=未启用软限位 (零位已存, 但不置为已建立参考), -6=非绝对式轴,
+ *           -7=标定未保存，当前轴未建立参考，修复存储后重新标定 */
+typedef struct {
+    uint8_t axis_letter;   /* 轴字母 (单轴) */
+    uint8_t _pad[3];
+    double  g53_pos;       /* 该轴当前 G53 坐标 (mm 或 deg) */
+} SmcSetReferenceReq;      /* pack(1) 12B */
+typedef struct {
+    int32_t ret_code;
+    int32_t offset[2];     /* 生效零位 (home_offset+homing_shift); 未用到的从站位 = -999999 */
+    double  pos;           /* 重标后的 G53 位置 (= g53_pos) */
+} SmcSetReferenceRes;      /* pack(1) 20B */
+
+/* SMC_GET_REFERENCE (0x0093): 逐轴参考点状态 (轴下标 = 房间号, 与快照掩码位一致) */
+typedef struct {
+    uint8_t  type;         /* 0=上电锚定 1=绝对式 */
+    uint8_t  referenced;   /* 1=G53 已建立 */
+    uint8_t  calibrated;   /* 1=档案零位有效 */
+    uint8_t  _pad;
+    int32_t  offset[2];    /* 生效零位 (home_offset+homing_shift) */
+    double   powerup_pos;  /* 上电实测位置 */
+    double   pos;          /* 当前指令位置 */
+} SmcRefState_t;          /* pack(1) 28B */
+typedef struct { uint32_t reserved; } SmcGetReferenceReq;
+typedef struct {
+    int32_t ret_code;
+    SmcRefState_t axis[AXIS_NUM];   /* pack(1) 4 + 28×5 = 144B */
+} SmcGetReferenceRes;
+
+/* SMC_SIM_FORCE_SOFT_LIMIT (0x0094): sim-only 测试钩子 (2026-12-03)。
+ * SMC_ConfigSoftLimit 在运动中拒绝修改, 而 RT 每周期软限位后备检查只有"运动途中越界"
+ * 才触发 — 入队检查已覆盖所有自然路径, 故用本钩子直接写 g_axis 软限位来覆盖该路径。
+ * 请求布局同 SmcConfigSoftLimitReq (pack(1) 21B)。ret_code: 0=成功, -1=轴未知, -2=非 sim */
+typedef struct {
+    char    axis_letter;
+    int32_t enable;
+    double  neg_limit_mm;
+    double  pos_limit_mm;
+} SmcSimForceSoftLimitReq;
+typedef struct { int32_t ret_code; } SmcSimForceSoftLimitRes;
 
 #pragma pack(pop)
 

@@ -152,9 +152,9 @@ static double wrap_rotary_shortest(int axis_idx, double machine_cur,
     if (fabs(machine_tgt - best) < 1e-9) return machine_tgt;
 
     // 软限位候选选择 (机械域, 与 api 层 check_soft_limits 同一坐标系)
-    if (g_axis[axis_idx].enable_soft_limit) {
-        double lo = g_axis[axis_idx].soft_limit_neg;
-        double hi = g_axis[axis_idx].soft_limit_pos;
+    if (axis_sl_active(&g_axis[axis_idx])) {
+        double lo = axis_lower(&g_axis[axis_idx]);
+        double hi = axis_upper(&g_axis[axis_idx]);
         double cand_p = best + 360.0, cand_m = best - 360.0;
         int ok_best = (best  >= lo - 1e-9 && best  <= hi + 1e-9);
         int ok_p    = (cand_p >= lo - 1e-9 && cand_p <= hi + 1e-9);
@@ -2066,16 +2066,16 @@ int parse_gcode_line(const char *gcode_line)
 
             // 软限位检查 (与 axis_ctrl.c:check_soft_limits 同语义, 但该函数 static 不可直接调)
             for(int i = 0; i < AXIS_NUM; i++){
-                if(g_axis[i].enable_soft_limit){
-                    if(machine_target_pos[i] > g_axis[i].soft_limit_pos ||
-                       machine_target_pos[i] < g_axis[i].soft_limit_neg){
+                if(axis_sl_active(&g_axis[i])){
+                    if(machine_target_pos[i] > axis_upper(&g_axis[i]) ||
+                       machine_target_pos[i] < axis_lower(&g_axis[i])){
                         char ev_buf[64];
                         printf("[Parser] G28 中间点 %s=%.3f 超软限位 [%.2f, %.2f]\n",
                                g_axis[i].axis_name, machine_target_pos[i],
-                               g_axis[i].soft_limit_neg, g_axis[i].soft_limit_pos);
+                               axis_lower(&g_axis[i]), axis_upper(&g_axis[i]));
                         snprintf(ev_buf, sizeof(ev_buf), "G28 mid %s=%.2f SL [%.1f,%.1f]",
                                  g_axis[i].axis_name, machine_target_pos[i],
-                                 g_axis[i].soft_limit_neg, g_axis[i].soft_limit_pos);
+                                 axis_lower(&g_axis[i]), axis_upper(&g_axis[i]));
                         EventLogger_Push(SEVERITY_ALARM, SOURCE_PARSER, 0x0024, i, ev_buf);
                         atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
                         return -1;

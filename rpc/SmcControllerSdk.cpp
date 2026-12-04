@@ -25,6 +25,11 @@
 #include <cctype>
 #include <cstring>
 #include <cstdio>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
     #pragma comment(lib, "ws2_32.lib")
@@ -982,6 +987,26 @@ bool SmcController::MpgStatus(SmcMpgStatusRes &out)
     uint32_t payload_len = 0;
     std::memset(&out, 0, sizeof(out));
     if (!sendRequest(SMC_CMD_MPG_STATUS, nullptr, 0)) return false;
+    if (!recvResponse(err_code, &out, sizeof(out), payload_len)) return false;
+    return err_code == SMC_OK && payload_len >= sizeof(out);
+}
+
+/* 参考点 (2026-12-03): SetReference / GetReference (RPC 0x0092 / 0x0093) */
+bool SmcController::SetReference(char axis_letter, double g53_pos, int &out_ret_code)
+{
+    SmcSetReferenceReq req;
+    std::memset(&req, 0, sizeof(req));
+    req.axis_letter = (uint8_t)axis_letter;
+    req.g53_pos     = g53_pos;
+    return invokeIntRet(SMC_CMD_SET_REFERENCE, out_ret_code, &req, sizeof(req));
+}
+
+bool SmcController::GetReference(SmcGetReferenceRes &out)
+{
+    int32_t err_code = 0;
+    uint32_t payload_len = 0;
+    std::memset(&out, 0, sizeof(out));
+    if (!sendRequest(SMC_CMD_GET_REFERENCE, nullptr, 0)) return false;
     if (!recvResponse(err_code, &out, sizeof(out), payload_len)) return false;
     return err_code == SMC_OK && payload_len >= sizeof(out);
 }

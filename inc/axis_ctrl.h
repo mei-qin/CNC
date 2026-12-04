@@ -36,7 +36,10 @@ void diagnose_sync_failure(int axis_idx);
 void axis_read_txpdo(int axis_idx);
 
 int32 axis_pdo_read_pos(int slave_id);
+int axis_pair_aligned(int idx);
+int32_t axis_peak_follow_error(int idx);
 int32_t axis_pdo_read_follow_err(int slave_id);
+int axis_pdo_read_limit_input(int slave_id, uint32_t *word, int *valid);
 void axis_homing(int axis_idx);
 // P0-1: 多轴串行回零 + all-or-nothing 回滚 (HomeAll/G28 用)
 int axis_homing_multi(const int *axis_indices, int count, int source);
@@ -54,6 +57,9 @@ void api_push_rel(double tx,double ty,double tz,double speed);
 void api_sync_planner_cursor();
 double api_get_cursor(int axis_idx);
 int is_trajectory_finished();
+// 参考点 (2026-12-03): 所有已配置从站的轴 G53 均已建立参考 (程序/MDI/回零的门控)。
+// @Thread-Safety: 逐轴原子读
+int axis_all_referenced(void);
 // G93 jerk-bounded 转移剖面 (论文1 IV-E, 2026-09-16): 配置 + 链状态清零
 // (程序启动时调 reset; enable=0 时严格块完全退化为 IV-C 现行为)
 extern int    g_g93_jerk_enable;

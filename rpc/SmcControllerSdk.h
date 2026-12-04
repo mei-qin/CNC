@@ -249,6 +249,20 @@ public:
     bool MpgStatus(SmcMpgStatusRes &out);
 
     /* =============================================================
+     * 参考点 (2026-12-03): 绝对式编码器轴的 G53 建立 (RPC 0x0092 / 0x0093)
+     *
+     * SetReference: "告诉系统这个轴在哪" — g53_pos 为该轴当前 G53 坐标, 0 = 当前位
+     *             设为 G53 零点。标定 / 参考丢失后重新采纳共用; 仅档案 ref_type=1 的轴。
+     *             out_ret_code: 0=成功, -1=前置条件不满足, -3=RT 拒绝 (轴忙),
+     *             -4=位置非法或在该轴软限位外, -5=未启用软限位 (零位已存, 未建立参考),
+     *             -6=非绝对式轴。逐轴是否已建立参考见快照 v7 的 axis_referenced[]。
+     * GetReference: 逐轴状态 (类型/已建立参考/已标定/生效零位/上电位置/当前位置)
+     * 返回: true=协议层成功
+     * ============================================================= */
+    bool SetReference(char axis_letter, double g53_pos, int &out_ret_code);
+    bool GetReference(SmcGetReferenceRes &out);
+
+    /* =============================================================
      * P0-A: 软急停 (Emergency Stop) — ISO 13850 软件层
      *
      * 一站式触发: 内核原子序列清队列 + 设 alarm + 关激光 + 抬刀 + 推事件.
@@ -265,19 +279,9 @@ public:
                        const std::string &message = "");
 
     /* =============================================================
-     * B2 (2026-07-23): 双驱龙门轴 pre-align 锚定前预对中
-     *
-     * 仅对 slave_count==2 双驱轴生效. method 35 软件法把当前位置标为零,
-     * 若主从存在静态机械差, 该差会被永久固化到 homing_shift, 导致龙门梁
-     * "先天歪斜" + gantry_sync 持续误报 + 机械应力累积.
-     * pre-align 在 CiA402 homing 触发前先走 CSP 临时对中到 (p_m+p_s)/2,
-     * 收敛到 tol_pulse 内再触发 homing, 从源头消除静态差.
-     *
-     * 配置时序: SMC_InitAndStart 之前 (与 ConfigHomingAxis 同语义)
-     * tol_pulse: 0=跳过 pre-align (默认); 推荐 pulse_per_mm × 0.05mm
-     * timeout_ms: [500, 30000], 默认 3000
-     * 超时则 homing 走 FAULT 路径 (event 0x000D)
-     * ============================================================= */
+     * 双驱使能/回零偏差上限。超差拒绝，普通回零不自动对中。
+     * 硬件档案上限始终有效。timeout_ms 为协议兼容参数。
+     */
     bool ConfigGantryAlign(char axis_letter, int32_t tol_pulse, int timeout_ms,
                            int &out_ret_code);
 

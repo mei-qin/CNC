@@ -27,6 +27,9 @@ static Gl10View views[PS_ECAT_TOPO_MAX];
 static atomic_int view_count;
 static _Atomic unsigned long long bus_epoch, verified_epoch, sample_epoch;
 static _Atomic unsigned long long samples[PS_ECAT_TOPO_MAX];
+/* RT 线程私有 (仅 ecat_thread_rt 读写, 无并发): 本周期各 GL10 站的输入字与有效标志 */
+static uint16_t rt_word[PS_ECAT_TOPO_MAX];
+static uint8_t  rt_valid[PS_ECAT_TOPO_MAX];
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "GL10 RT samples require lock-free 64-bit stores");
 
 int gl10_is_coupler(const ec_slavet *slave)
@@ -241,17 +244,35 @@ int gl10_revalidate(ecx_contextt *bus)
 
 // @Context: 1ms Hard-RT Thread (EtherCAT)
 // @Danger: NO BLOCKING, NO MATH.H (sqrt/acos/pow), NO PRINTF, NO MALLOC.
+// valid 由调用方按本周期的总线状态给出 (坏帧容忍与总线故障锁存同口径)。
+// RT 快照每周期先整体作废: 未核对 / 失效 / 坏帧都不得沿用上周期的副本。
 void gl10_publish_cycle(int valid, uint64_t ms)
 {
     int count = atomic_load_explicit(&view_count, memory_order_acquire);
-    if (!count) return;
     uint64_t epoch = atomic_load_explicit(&bus_epoch, memory_order_acquire);
-    if (atomic_load_explicit(&verified_epoch, memory_order_acquire) != epoch) return;
+    memset(rt_valid, 0, sizeof(rt_valid));
+    if (!count || atomic_load_explicit(&verified_epoch, memory_order_acquire) != epoch) return;
     for (int i = 0; i < count; ++i) {
-        uint64_t stamp = valid ? (ms << 16) | word_at(&views[i]) : 0;
-        atomic_store_explicit(&samples[views[i].station-1], stamp, memory_order_release);
+        int sid = views[i].station;
+        uint16_t word = 0;
+        if (valid) {
+            word = word_at(&views[i]);
+            rt_word[sid-1] = word;
+            rt_valid[sid-1] = 1;
+            atomic_store_explicit(&samples[sid-1], (ms << 16) | word, memory_order_release);
+        } else {
+            atomic_store_explicit(&samples[sid-1], 0, memory_order_release);
+        }
     }
     atomic_store_explicit(&sample_epoch, epoch, memory_order_release);
+}
+
+// @Context: 1ms Hard-RT Thread (EtherCAT), 须在同周期 gl10_publish_cycle 之后调用
+// @Danger: 仅拷贝, NO BLOCKING / NO MALLOC。本周期未发布有效样本的站 valid=0。
+void gl10_rt_snapshot(LimitSample_t *out, int count)
+{
+    for (int i = 0; i < count && i < PS_ECAT_TOPO_MAX; ++i)
+        out[i] = (LimitSample_t){rt_valid[i] ? rt_word[i] : 0, rt_valid[i]};
 }
 
 // @Context: Non-RealTime Background Thread

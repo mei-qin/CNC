@@ -193,7 +193,7 @@ int32_t sim_drive_get_follow_err(int axis_idx, int slave_subidx)
      * 拉伸 (段消费被冻结) 的根因。
      * 报警监控链完好: sim_drive_inject_fault 走 SW_ERROR(case-3, 在跟随误差
      * 监控之前置 FAULT), 不经此函数, 0828 类事故回归测试不受影响。 */
-    return (int32_t)((m->target - m->pos) / 10);
+    return (int32_t)(((int64_t)m->target - m->pos) / 10);
 }
 
 int sim_drive_inject_fault(int axis_idx, int slave_subidx)
@@ -217,6 +217,14 @@ int sim_drive_config_alpha(int axis_idx, double alpha)
     if (axis_idx < 0 || axis_idx >= AXIS_NUM) return -1;
     if (!(alpha > 0.0) || !(alpha < 1.0)) return -1;
     g_sim_axis[axis_idx].alpha = alpha;
+    return 0;
+}
+
+int sim_drive_set_boot_pos(int axis_idx, int slave_subidx, int32_t pos)
+{
+    if (axis_idx < 0 || axis_idx >= AXIS_NUM) return -1;
+    if (slave_subidx < 0 || slave_subidx >= MAX_SLAVES_PER_AXIS) return -1;
+    g_sim_axis[axis_idx].motor[slave_subidx].pos = pos;
     return 0;
 }
 

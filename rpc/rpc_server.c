@@ -1531,6 +1531,55 @@ static int handle_client_request(int client_fd)
         break;
     }
 
+    /* ===== 参考点 (2026-12-03): 0x0092 设置 (标定 / 参考丢失后重新采纳) / 0x0093 查询 ===== */
+    case SMC_CMD_SET_REFERENCE: {
+        if (req_hdr.data_len < sizeof(SmcSetReferenceReq)) {
+            res_hdr.err_code = SMC_ERR_PARAM; break;
+        }
+        SmcSetReferenceReq *req = (SmcSetReferenceReq *)payload;
+        SmcSetReferenceRes *res = (SmcSetReferenceRes *)resp_buf;
+        res->ret_code = SMC_SetReference((char)req->axis_letter, req->g53_pos);
+        res->offset[0] = 0;
+        res->offset[1] = 0;
+        res->pos = 0.0;
+        {
+            SmcRefState_t st[AXIS_NUM];
+            int letter = toupper((unsigned char)req->axis_letter);
+            int idx = (letter >= 'A' && letter <= 'Z') ? g_axis_map[letter - 'A'] : -1;
+            if (SMC_GetReference(st) == 0 && idx >= 0 && idx < AXIS_NUM) {
+                res->offset[0] = st[idx].offset[0];
+                res->offset[1] = st[idx].offset[1];
+                res->pos      = st[idx].pos;
+            }
+        }
+        printf("[rpc] SetReference %c pos=%.4f ret=%d\n",
+               (char)req->axis_letter, req->g53_pos, res->ret_code);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcSetReferenceRes);
+        break;
+    }
+    case SMC_CMD_GET_REFERENCE: {
+        /* 无 Req; Res = 逐轴 (类型/已建立参考/已标定/零位×2/上电位置/当前位置) */
+        SmcGetReferenceRes *res = (SmcGetReferenceRes *)resp_buf;
+        res->ret_code = SMC_GetReference(res->axis);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcGetReferenceRes);
+        break;
+    }
+    case SMC_CMD_SIM_FORCE_SOFT_LIMIT: {
+        /* sim-only: 绕过静止闸门直接改软限位 (验证 RT 后备检查) */
+        if (req_hdr.data_len < sizeof(SmcSimForceSoftLimitReq)) {
+            res_hdr.err_code = SMC_ERR_PARAM; break;
+        }
+        SmcSimForceSoftLimitReq *req = (SmcSimForceSoftLimitReq *)payload;
+        SmcSimForceSoftLimitRes *res = (SmcSimForceSoftLimitRes *)resp_buf;
+        res->ret_code = SMC_SimForceSoftLimit(
+            req->axis_letter, req->enable, req->neg_limit_mm, req->pos_limit_mm);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcSimForceSoftLimitRes);
+        break;
+    }
+
     /* ===== 逐轴伺服使能 (2026-11-27): 0x008D 状态查询 / 0x008E sim 测试钩子 ===== */
     case SMC_CMD_GET_AXIS_STATUS: {
         /* 无 Req; Res = 掩码 + 逐轴 (状态/阶段/从站/状态字/故障码/重试次数) */
@@ -1797,6 +1846,13 @@ static int kernel_init_hw(const char *iface)
         if (hw->ax[i].dyn_type == 1)
             SMC_ConfigRotWrapEnable(hw->axis_order[i][0], hw->ax[i].rot_wrap_enable);
 
+    /* 8.6 参考点 (2026-12-03): ref_type 0=上电锚定 (现状) / 1=绝对式 (档案存编码器零位)。
+     *     绝对式已标定的轴上电用档案零位 → G53 跨断电固定; 未标定则上电后不建立参考,
+     *     待 SMC_SetReference 标定。必须在 SMC_InitAndStart (RT 首周期锚定) 之前。 */
+    for (int i = 0; i < hw->axis_count && i < AXIS_NUM; i++)
+        if(SMC_ConfigAxisReference(hw->axis_order[i][0], hw->ax[i].ref_type,
+                                   hw->ax[i].ref_offset[0], hw->ax[i].ref_offset[1])!=0) return -1;
+
     /* 9. 双驱龙门 (按拓扑自动发现): sync 三值来自档案;
      *    align tol 由 ppu 折算 0.05mm (派生值, 不入档案) */
     for (int i = 0; i < hw->axis_count && i < AXIS_NUM; i++) {
@@ -1807,8 +1863,7 @@ static int kernel_init_hw(const char *iface)
                                       hw->ax[i].gs_tol_pulse,
                                       hw->ax[i].gs_max_err_pulse,
                                       hw->ax[i].gs_err_time_ms);
-        SMC_ConfigGantryAlign(letter, (int32_t)(hw->ax[i].ppu * 0.05), 3000);
-        printf("[hw] 双驱轴 %c: 龙门同步 (档案) + 预对中 (ppu 折算)\n", letter);
+        printf("[hw] 双驱轴 %c: 龙门同步报警 (档案)\n", letter);
     }
 
     /* 10. A4 Z 安全抬升 (auto_on_alarm 来自档案, 默认 0 — 2026-08-28 实机禁用
@@ -1828,6 +1883,23 @@ static int kernel_init_hw(const char *iface)
                              hw->ax[i].hm_timeout_ms);
     if (hw->homing_order[0] != '\0')
         SMC_ConfigHomingAllEx(hw->homing_order, hw->auto_on_init);
+
+    /* Configure after homing settings. The profile ceiling also applies
+     * if a client subsequently changes the runtime gantry tolerance. */
+    for(int i=0;i<hw->axis_count && i<AXIS_NUM;i++){
+        if(hw->ax[i].is_dual!=1) continue;
+        char letter=hw->axis_order[i][0];
+        int idx=g_axis_map[letter-'A'];
+        double derived=hw->ax[i].ppu*0.05;
+        if(idx<0 || idx>=AXIS_NUM || !(derived>=0 && derived<=INT32_MAX)) return -1;
+        int tol=hw->ax[i].gs_enable_tol;
+        if(tol<0) tol=(int)derived;
+        g_axis[idx].pair_limit_configured=1;
+        g_axis[idx].pair_limit=tol;
+        if(SMC_ConfigGantryAlign(letter,tol,3000)!=0) return -1;
+        printf("[hw] %c gantry enable/home limit %d pulses; no automatic squaring\n",
+               letter,axis_skew_limit(&g_axis[idx],tol));
+    }
 
     /* 11.5 P0-2 (2026-09-09): 激光互锁规则表 (软 PLC 地基, 数据驱动互锁)
      *     count=0 跳过 = 内核默认 6 路链 (laser_ctrl.c bit_di_* 固定映射);

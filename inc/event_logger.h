@@ -68,6 +68,10 @@ extern "C" {
  *            0x000E 使能超时锁存 / 0x000F 伺服故障锁存 (2026-11-27 逐轴使能)
  *            0x0050 EtherCAT wkc 丢失 (总线故障锁存) / 0x0051 总线取证 (逐站) / 0x0052 总线恢复
  *            0x0053 伺服故障文字诊断 (WARN; 该轴锁存后 ALARM) / 0x0054 故障复位后重新使能
+ *            0x0055 上电参考校验 (INFO 通过 / WARN 未标定·无软限位·龙门倾斜超容差 / ALARM 上电位置
+ *                    越界; value=轴 idx, 龙门倾斜条目 value=主从逻辑偏差脉冲数; 2026-12-03)
+ *            0x0056 点动被拒: 已在软限位外 (WARN, value=轴 idx, 2026-12-03)
+ *            0x0057 位置范围或双驱偏差异常，拒绝使能或回零 (ALARM, value=轴 idx)
  * LASER=3:   0x0010 互锁触发 (实际用法: 通用, value=interlock 位图; 0x8000=系统报警联动)
  *            0x0011 estop soft / 0x0012 laser ALM / 0x0013 water/gas (预留细分, 未用)
  *            0x0014 互锁复位 (INFO, value=复位前位图, 与 0x0010 闭环对照; P0-3c 2026-09-09)
@@ -96,6 +100,12 @@ extern "C" {
  *            0x0049 MPG 目标被软限位钳位 (WARN, value=轴 idx)
  *            0x004A MPG 设备状态变化 (INFO, value=0 无 1 虚拟 2 USB; M2 起用)
  *            0x004B MPG 注入被拒 (WARN, value=轴 idx; 模式互斥/伺服未就绪)
+ *            0x004C 运动请求因轴未建立参考被拒 (WARN, value=轴 idx 或 -1 全轴; 程序启动/MDI/
+ *                    回零/安全抬升/设工件零点; 2026-12-03)
+ *            0x004D 参考已设置 SetReference (INFO, value=轴 idx) / 0x004E SetReference 被拒 (WARN)
+ *            0x004F MPG 目标被挡: 已在软限位外 (WARN, value=轴 idx, 2026-12-03)
+ * RT=2:       0x0024 软限位越界 (ALARM, value=轴 idx; 每周期后备检查, 仅程序插补期间边沿触发;
+ *                    与 PARSER 0x0024 同号便于检索, 2026-12-03)
  * CONFIG=7:  0x0001 profile 加载成功 / 0x0002 加载失败回退默认 / 0x0003 参数变更审计
  *            0x0004 参数被拒 / 0x0005 档案落盘 (0=ok, -1=fail) / 0x0006 写保护拒绝
  *            (code 定义见 param_store.h PS_EV_*)

@@ -57,7 +57,8 @@ extern "C" {
 
 /* ---- 帧标识 (与 SmcPushFrameHeader.magic 一致) ---- */
 #define SMC_SNAPSHOT_MAGIC    0x534E4150u   /* "SNAP" little-endian */
-#define SMC_SNAPSHOT_VERSION  6u   /* v6: MPG 手轮字段 (2026-12-02, 追加在结构体末尾)
+#define SMC_SNAPSHOT_VERSION  7u   /* v7: 参考点字段 axis_referenced / axis_ref_type (2026-12-03, 追加在末尾)
+                                    *      v6: MPG 手轮字段 (2026-12-02, 追加在结构体末尾)
                                     *      v5: 逐轴伺服状态字段 (2026-11-27, 契约 §29-2)
                                     *      v4: P2-A 实时倍率字段 (2026-07-16)
                                     *      v3: 加 current_seg_id + segment_progress 字段 (2026-07-13, P0-c) */
@@ -73,6 +74,7 @@ extern "C" {
 #define SMC_SNAP_FLAG_RESUME_READY 0x00000020u  /* 断点续切: SEARCH 已冻结边界, 可 ResumeStart
                                                  * (g_program_resume_ready==1, UI 显示"可续切"按钮) */
 #define SMC_SNAP_FLAG_SERVO_FAULT  0x00000040u  /* v5: 有轴故障锁存或总线故障锁存 (2026-11-27) */
+#define SMC_SNAP_FLAG_UNREFERENCED  0x00000080u  /* v7: 有已配置轴未建立参考 (程序/MDI/回零被拒, 只允许点动/手轮) */
 
 /* P0-a 状态快照结构 (~200B, AXIS_NUM=5)
  *
@@ -198,6 +200,13 @@ typedef struct {
     uint8_t  _pad_mpg;
     double   mpg_vel_mm_s;
     double   mpg_target_pos;
+
+    /* === v7: 参考点 (2026-12-03; axis_referenced 逐轴原子读, 发布线程 best-effort 镜像) ===
+     * axis_referenced: 1 = 该轴 G53 已建立 (软限位生效 / 允许程序运动);
+     *                  0 = 未建立 (只允许点动/手轮; 程序启动返回 -5, 事件 MANUAL 0x004C)。
+     * axis_ref_type:   0=上电锚定 (上电即视为已建立) 1=绝对式 (上电行程校验或 SetReference 通过后建立)。 */
+    uint8_t  axis_referenced[AXIS_NUM];
+    uint8_t  axis_ref_type[AXIS_NUM];
 } SMC_Snapshot_t;
 
 #pragma pack(pop)

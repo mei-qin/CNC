@@ -3,6 +3,7 @@
 #include "gl10_input.h"
 #include "global_def.h"
 #include "axis_ctrl.h"
+#include "param_store.h"
 #include "planner.h"
 #include "trace_logger.h"
 #include "sim_engine.h"
@@ -49,6 +50,8 @@ _Atomic uint32_t g_servo_bus_fault_seq = 0;   /* 总线故障锁存次数 (+1/�
 _Atomic int      g_servo_sim_bus_inject = 0;  /* sim-only: 1 = 模拟 wkc 丢失 (测试钩子写) */
 _Atomic int      g_rt_exit            = 0;    /* 1 = RT 线程退出主循环 (SMC_Close 在 ecx_close 后置) */
 static _Atomic int g_wkc_bad_ms        = 0;    /* wkc != expectedWKC 的连续周期数 (仅实机) */
+/* 限位输入来源含 di/nl/pl 时, bring-up 把 0x60FD 追加进伺服 TxPDO (ecat_bringup 写一次, 之后只读) */
+_Atomic int g_servo_pdo_has_limit_word  = 0;
 
 /* ---- P0-4a (2026-09-10): 期望拓扑表 (kernel_init_hw 注入, bring-up 校验) ---- */
 static EcatTopoExpect_t g_topo_expect[ECAT_TOPO_MAX];
@@ -434,6 +437,7 @@ static int rt_mpg_step(void)
     else if (atomic_load_explicit(&I->jog_active_req, memory_order_acquire) != 0)
         gate = MPG_GATE_MODE;   /* JOG/MPG RT 级互斥 (两侧 RPC 检查存在 TOCTOU 缝隙) */
     else if (!rt_servo_axis_ready(jn)) gate = MPG_GATE_SERVO;
+    else if (axis_needs_reference(&g_axis[jn])) gate = MPG_GATE_MODE;
     else if ((I->homing_state != 0 && I->homing_state != 3)
              || I->safe_lift_state != 0
              || g_parser_ctrl.is_running) gate = MPG_GATE_MODE;
@@ -475,20 +479,41 @@ static int rt_mpg_step(void)
             if (I->mpg_target > cmd + stop)      I->mpg_target = cmd + stop;
             else if (I->mpg_target < cmd - stop) I->mpg_target = cmd - stop;
         }
-        if (g_axis[jn].enable_soft_limit) {
-            if (I->mpg_target > g_axis[jn].soft_limit_pos) {
-                I->mpg_target = g_axis[jn].soft_limit_pos;
-                if (!I->mpg_clamp_latched) {
-                    I->mpg_clamp_latched = 1;
-                    EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
-                                     "mpg target clamped at soft limit +");
+        if (axis_sl_active(&g_axis[jn])) {
+            /* 2026-12-03 界外规则: 当前指令位已在界外且目标继续向外 → 目标钉在当前指令位
+             * (0x004F), 不再把目标钳回界内造成"摇向外却反向走"。其余仍钳在限位 (0x0049)。 */
+            double cmd_now = g_axis[jn].current_cmd_pos;
+            if (I->mpg_target > axis_upper(&g_axis[jn])) {
+                if (cmd_now > axis_upper(&g_axis[jn])) {
+                    if (I->mpg_target > cmd_now) I->mpg_target = cmd_now;
+                    if (!I->mpg_clamp_latched) {
+                        I->mpg_clamp_latched = 1;
+                        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004F, jn,
+                                         "mpg blocked: already outside soft limit +");
+                    }
+                } else {
+                    I->mpg_target = axis_upper(&g_axis[jn]);
+                    if (!I->mpg_clamp_latched) {
+                        I->mpg_clamp_latched = 1;
+                        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
+                                         "mpg target clamped at soft limit +");
+                    }
                 }
-            } else if (I->mpg_target < g_axis[jn].soft_limit_neg) {
-                I->mpg_target = g_axis[jn].soft_limit_neg;
-                if (!I->mpg_clamp_latched) {
-                    I->mpg_clamp_latched = 1;
-                    EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
-                                     "mpg target clamped at soft limit -");
+            } else if (I->mpg_target < axis_lower(&g_axis[jn])) {
+                if (cmd_now < axis_lower(&g_axis[jn])) {
+                    if (I->mpg_target < cmd_now) I->mpg_target = cmd_now;
+                    if (!I->mpg_clamp_latched) {
+                        I->mpg_clamp_latched = 1;
+                        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004F, jn,
+                                         "mpg blocked: already outside soft limit -");
+                    }
+                } else {
+                    I->mpg_target = axis_lower(&g_axis[jn]);
+                    if (!I->mpg_clamp_latched) {
+                        I->mpg_clamp_latched = 1;
+                        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
+                                         "mpg target clamped at soft limit -");
+                    }
                 }
             } else {
                 I->mpg_clamp_latched = 0;
@@ -599,9 +624,80 @@ static inline int rt_axis_all_sw(const AxisCtrl_t *ax, uint16_t state)
 }
 
 /* 把指令位锚定到主驱实际位置 (与各握手步入口的锚定同式, 保证 PDO 输出连续) */
+/* @Context: 1 ms RT. Compare against permanent calibration even after a
+ * restart. The secondary hold trim is output-only, never part of this test. */
+static inline int64_t rt_feedback(const AxisCtrl_t *a, int s)
+{
+    return (int64_t)axis_pdo_read_pos(a->slave_ids[s])-a->home_offset[s]-a->homing_shift[s];
+}
+
+/* @Context: RT. Validate the entire pair before sending either control word.
+ * A signed counter boundary is ambiguous without drive-specific wrap semantics. */
+static inline int rt_enable_positions(int i, int capture, int32_t target[])
+{
+    AxisCtrl_t *a=&g_axis[i];
+    int64_t master=rt_feedback(a,0);
+    if(master<INT32_MIN || master>INT32_MAX) return 0;
+    for(int s=0;s<a->slave_count;s++){
+        int32_t actual=axis_pdo_read_pos(a->slave_ids[s]);
+        if(capture) a->enable_hold[s]=actual;
+        target[s]=a->enable_hold[s];
+        int64_t drift=(int64_t)actual-target[s];
+        if(drift>FOLLOW_ERR_MAX_PULSE || drift<-(int64_t)FOLLOW_ERR_MAX_PULSE) return 0;
+        int64_t pos=rt_feedback(a,s);
+        if(pos<INT32_MIN || pos>INT32_MAX) return 0;
+        if(a->ref_type==1 && atomic_load_explicit(&a->referenced,memory_order_acquire)){
+            double x=(double)pos/a->pulse_per_unit;
+            double margin=a->axis_type==1?10.0:20.0;
+            if(!a->enable_soft_limit || !(x>=a->soft_limit_neg-margin &&
+                                        x<=a->soft_limit_pos+margin)) return 0;
+        }
+        if(s){
+            int64_t delta=pos-master;
+            int tol=axis_skew_limit(a,g_homing_cfg.axis[i].gantry_align_tol_pulse);
+            if(tol<0 || delta>tol || delta<-(int64_t)tol) return 0;
+            if(capture) a->standby_trim=(int32_t)delta;
+        }
+        if(a->ref_type==1 && a->ref_calibrated &&
+           !axis_span_fits(a,(int64_t)a->home_offset[s]+a->homing_shift[s]+(s?a->standby_trim:0)))
+            return 0;
+    }
+    return 1;
+}
+
+/* @Context: RT. Stage all physical targets in 64 bits. No partial pair writes. */
+static inline int rt_motion_targets(AxisCtrl_t *a, int32_t target[])
+{
+    double p=a->current_cmd_pos*a->pulse_per_unit;
+    if(!(p>=INT32_MIN && p<=INT32_MAX)) return 0;
+    int64_t logical=(int64_t)(p>=0?p+0.5:p-0.5);
+    for(int s=0;s<a->slave_count;s++){
+        int64_t raw=logical+a->home_offset[s]+a->homing_shift[s]+(s?a->standby_trim:0);
+        if(raw<INT32_MIN || raw>INT32_MAX) return 0;
+        int64_t gap=raw-axis_pdo_read_pos(a->slave_ids[s]);
+        if(gap>INT32_MAX || gap<-(int64_t)INT32_MAX) return 0;
+        target[s]=(int32_t)raw;
+    }
+    return 1;
+}
+
+/* @Context: RT. A reset starts a new handshake and must pass the same checks. */
+static inline void rt_position_latch(int i)
+{
+    AxisCtrl_t *a=&g_axis[i];
+    a->cia_step=5;
+    a->cia_step_delay=0;
+    a->servo_state=SERVO_FAULT_LATCHED;
+    atomic_store_explicit(&a->position_blocked,1,memory_order_release);
+    if(a->ref_type==1) atomic_store_explicit(&a->referenced,0,memory_order_release);
+    atomic_store_explicit(&g_sys_alarm_state,1,memory_order_release);
+    EventLogger_Push(SEVERITY_ALARM,SOURCE_DRIVE,0x0057,i,
+                     "position invalid or gantry skew: enable inhibited");
+}
+
 static inline void rt_axis_anchor_cmd(AxisCtrl_t *ax)
 {
-    int32_t raw = axis_pdo_read_pos(ax->slave_ids[0]) - ax->home_offset[0] - ax->homing_shift[0];
+    int64_t raw = rt_feedback(ax,0);
     double ppu = ax->pulse_per_unit;
     ax->current_cmd_pos = (ppu > 1e-6) ? (double)raw / ppu : 0.0;
 }
@@ -772,13 +868,19 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
             }
 
             // ---- 仿真模式: 跳过真实 EtherCAT 收发 ----
+            int bus_live = 1;   /* 本周期过程数据可信 (sim 恒为 1, 限位仿真适配器不使用) */
             if (g_sim_mode) {
                 wkc = expectedWKC > 0 ? expectedWKC : 1;
                 // 跳过 ec_sync (无物理 DC 时钟)
             } else {
                 wkc = ecx_receive_processdata(&ctx, EC_TIMEOUTRET);
-                gl10_publish_cycle(inOP && expectedWKC > 0 && wkc == expectedWKC &&
-                                   !atomic_load_explicit(&g_servo_bus_fault, memory_order_relaxed),
+                /* 过程数据可信度与总线故障锁存同口径: 连续坏帧 < SERVO_WKC_FAULT_MS 时沿用
+                 * 上帧数据, 达到即判不可信。GL10 发布与限位消费共用 — 坏帧时原始 IOmap 读到的
+                 * 就是上帧, GL10 若按单帧失效则两种限位来源口径不一。 */
+                int bad_ms = atomic_load_explicit(&g_wkc_bad_ms, memory_order_relaxed) + (wkc != expectedWKC);
+                bus_live = inOP && expectedWKC > 0 && bad_ms < SERVO_WKC_FAULT_MS &&
+                           !atomic_load_explicit(&g_servo_bus_fault, memory_order_relaxed);
+                gl10_publish_cycle(bus_live,
                                    (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
             }
 
@@ -797,11 +899,16 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
             }
 
             static int is_first_run=1;
-            if(is_first_run&&wkc>0){
+            int fresh_positions=g_sim_mode || (inOP && expectedWKC>0 && wkc==expectedWKC && bus_live);
+            if(is_first_run && fresh_positions){
                 for(int i=0;i<AXIS_NUM;i++){
                     for(int s=0;s<g_axis[i].slave_count;s++){
                         int slave_id=g_axis[i].slave_ids[s];
-                        g_axis[i].home_offset[s]=axis_pdo_read_pos(slave_id);
+                        /* 参考点 (2026-12-03): 绝对式已标定轴用档案零位 (G53 跨断电固定),
+                         * 其余沿用上电锚定 (home_offset = 当前编码器计数 → 逻辑位置从 0 起)。 */
+                        g_axis[i].home_offset[s]= (g_axis[i].ref_type==1 && g_axis[i].ref_calibrated)
+                                                 ? g_axis[i].ref_offset[s]
+                                                 : axis_pdo_read_pos(slave_id);
                         // v2 (2026-07-20): homing_shift 显式清零 (虽然 g_axis 全局零初始化,
                         //   此处显式 = 0 保证可读性 + 防首周期前 Non-RT 抢跑读到旧值).
                         g_axis[i].homing_shift[s]=0;
@@ -809,9 +916,29 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     // v2: 首周期锚定完成标志置位. 必须在所有 home_offset[s]/homing_shift[s]
                     //   写入完成后才置 1 (memory_order_release 保证顺序可见性).
                     //   Non-RT (SMC_HomeAxis 等) acquire 读此标志, 0 时拒绝执行防抢跑.
+                    /* 参考点 (2026-12-03): 指令位/插补器位置同步到实测逻辑位置 — 绝对式轴
+                     * 上电位置非零, 不能再依赖 BSS 的 0。与握手锚定 (rt_axis_anchor_cmd) 及
+                     * case 3 同步同式。上电锚定型沿用"软限位即生效"的既有语义置 referenced=1;
+                     * 绝对式由 Non-RT 上电校验 (SMC_ReferenceValidateAll) 置 1。 */
+                    if(g_axis[i].slave_count>0){
+                        rt_axis_anchor_cmd(&g_axis[i]);
+                        g_interpolator.current_pos[i]=g_axis[i].current_cmd_pos;
+                        /* SAFE_OP cycles can precede the first trustworthy position.
+                         * Publishing G53 here must not look like a speed excursion. */
+                        overtravel_rt_reanchor(i);
+                        g_axis[i].ref_powerup_pos=g_axis[i].current_cmd_pos;
+                        /* Record skew before enabling. Never square by jumping the secondary. */
+                        if(g_axis[i].slave_count>=2 && g_axis[i].ref_type==1
+                           && g_axis[i].ref_calibrated){
+                            g_axis[i].ref_powerup_tilt=rt_feedback(&g_axis[i],0)-rt_feedback(&g_axis[i],1);
+                        }
+                    }
+                    atomic_store_explicit(&g_axis[i].referenced,
+                                          (g_axis[i].ref_type==1)?0:1, memory_order_relaxed);
                     atomic_store_explicit(&g_axis[i].home_offset_anchored, 1,
                                           memory_order_release);
                 }
+                api_sync_planner_cursor();   /* 规划光标 = 各轴指令位 (已有 RT 调用先例) */
                 // P0 修复: is_first_run=0 必须在 if 块内, 只有 wkc>0 锚定成功才置 0.
                 // 原 BUG: is_first_run=0 在 if 块外, 首周期 wkc=0 (EtherCAT 刚启动 PDO 未交换)
                 //         时 home_offset[] 保持 0 但 is_first_run 已置 0, 下次永不锚定.
@@ -826,7 +953,16 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
             if (!g_sim_mode && ctx.slavelist[0].hasdc && (wkc > 0))
                 ec_sync(ctx.DCtime, cycletime, &toff);
 
-            overtravel_rt_inputs();
+            overtravel_rt_inputs(bus_live);
+            /* Publish both sides from one frame. Background RPC and homing
+             * readers must not combine positions from different PDO cycles. */
+            for(int i=0;i<AXIS_NUM;i++){
+                AxisCtrl_t *a=&g_axis[i];
+                if(a->slave_count==2)
+                    atomic_store_explicit(&a->pair_skew,
+                        fresh_positions?rt_feedback(a,0)-rt_feedback(a,1):INT64_MAX,
+                        memory_order_release);
+            }
 
             // ---- P1-3 (2026-09-12): 软 PLC 看门狗 ----
             // RUNNING 且 heartbeat 30ms 未刷新 → 软停机 + 事件 0x0004 (单次锁存,
@@ -892,8 +1028,15 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                  * 设计: 与 emergency_kill 同周期触发, RT 后续在安全点 (HOLD_PAUSED)
                  *       才真正启动抬升, 避免与 feedhold 平滑刹车冲突.
                  * 幂等保护: 仅 IDLE→PENDING, 已 PENDING/RUNNING/DONE 时 no-op. */
-                if (!overtravel_locked() && g_safe_lift_cfg.enabled && g_safe_lift_cfg.auto_on_alarm
-                    && g_interpolator.safe_lift_state == 0) {
+                /* 参考点 (2026-12-03): Z 未建立参考时 SafeZ 无意义, 不自动抬升 */
+                int blocked_position=0;
+                for(int k=0;k<AXIS_NUM;k++)
+                    blocked_position |= atomic_load_explicit(&g_axis[k].position_blocked,memory_order_relaxed);
+                if (!blocked_position && !overtravel_locked() && g_safe_lift_cfg.enabled && g_safe_lift_cfg.auto_on_alarm
+                    && g_interpolator.safe_lift_state == 0
+                    && (g_safe_lift_cfg.z_axis_idx < 0
+                        || atomic_load_explicit(&g_axis[g_safe_lift_cfg.z_axis_idx].referenced,
+                                                memory_order_relaxed))) {
                     g_interpolator.safe_lift_state  = 1;  /* PENDING */
                     g_interpolator.safe_lift_pending_fresh = 1;  /* 本 cycle 刚入 PENDING */
                     g_interpolator.safe_lift_source = SOURCE_DRIVE;
@@ -1005,7 +1148,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 if (g_interpolator.safe_lift_state == 2) {
                     /* 抬升中: alarm_reset_request 保持 1, 跳过本周期清, 不进 if 主体 */
                 } else {
-                    if (g_interpolator.safe_lift_state == 3
+                    if (g_interpolator.safe_lift_state == 4
+                        || g_interpolator.safe_lift_state == 3
                         || g_interpolator.safe_lift_state == 1) {
                         g_interpolator.safe_lift_state = 0;  /* → IDLE */
                     }
@@ -1171,7 +1315,13 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                      * Z 自身故障时抬升虽无法物理移动, 但状态机仍安全推进, 不崩溃。
                      * 注意: PDO 写入循环 (L1062+) 本身无条件每周期执行, 故 Z 就绪时必抬。 */
                     double cur_z = g_axis[z].current_cmd_pos;
-                    if (g_safe_lift_cfg.safe_z_target_mm <= cur_z) {
+                    if (axis_needs_reference(&g_axis[z]) ||
+                        (axis_sl_active(&g_axis[z]) && g_safe_lift_cfg.safe_z_target_mm>axis_upper(&g_axis[z]))) {
+                        g_interpolator.safe_lift_state=4;
+                        atomic_store_explicit(&g_sys_alarm_state,1,memory_order_release);
+                        EventLogger_Push(SEVERITY_ALARM,SOURCE_DRIVE,0x0024,z,
+                                         "lift rejected: reference or paired travel invalid");
+                    } else if (g_safe_lift_cfg.safe_z_target_mm <= cur_z) {
                         g_interpolator.safe_lift_state = 3;  /* DONE 直接 */
                         EventLogger_Push(SEVERITY_INFO,
                                          g_interpolator.safe_lift_source,
@@ -1199,6 +1349,13 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
              * 实际 SDO/轮询由 Non-RT (parser_thread/SMC_HomeAxis 异步路径) 的 axis_homing() 完成.
              * Non-RT axis_homing 入口会再次设 state==2 (idempotent). */
             /* 门控改逐轴 (2026-11-27): 回零轴已使能就绪即可 (回零轴未指定 = -1 时要求全轴) */
+            if(g_interpolator.homing_state==1 && g_interpolator.homing_axis_idx>=0 &&
+               !axis_pair_aligned(g_interpolator.homing_axis_idx)){
+                g_interpolator.homing_state=4;
+                atomic_store_explicit(&g_sys_alarm_state,1,memory_order_release);
+                EventLogger_Push(SEVERITY_ALARM,SOURCE_DRIVE,0x0057,
+                                 g_interpolator.homing_axis_idx,"homing blocked: check paired positions");
+            }
             if (g_interpolator.homing_state == 1
                 && g_homing_cfg.enabled
                 && rt_servo_axis_ready(g_interpolator.homing_axis_idx)) {
@@ -1489,22 +1646,46 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         g_interpolator.jog_cur_step_mm = cur_step;
                         new_pos = g_axis[j].current_cmd_pos + cur_step;
                     }
+                    /* Recovery jog: at most one machine unit per press, including
+                     * axes whose absolute coordinate is not yet trustworthy. */
+                    if(axis_needs_reference(&g_axis[j])){
+                        double origin=g_axis[j].recovery_origin;
+                        if(new_pos>=origin+1 || new_pos<=origin-1){
+                            new_pos=new_pos>origin?origin+1:origin-1;
+                            rt_jog_abort("reference recovery jog distance reached");
+                        }
+                    }
                     /* 软限位撞停 */
-                    if (g_axis[j].enable_soft_limit) {
-                        if (new_pos > g_axis[j].soft_limit_pos) {
-                            new_pos = g_axis[j].soft_limit_pos;
+                    if (axis_sl_active(&g_axis[j])) {
+                        /* 2026-12-03 界外规则: 当前位置已在界外时不再钳回 — 继续向外 → 原地不动
+                         * 并停止 (0x0056); 向内 → 放行原步长 (原实现把 new_pos 钳到限位,
+                         * 一周期跳到限位 = 位置阶跃)。从界内越过才停在限位 (0x000B)。 */
+                        double cur_pos = g_axis[j].current_cmd_pos;
+                        int stopped = 0, refused = 0, hi = 0;
+                        if (new_pos > axis_upper(&g_axis[j])) {
+                            hi = 1;
+                            if (cur_pos > axis_upper(&g_axis[j])) {
+                                if (new_pos > cur_pos) { new_pos = cur_pos; refused = 1; }
+                            } else {
+                                new_pos = axis_upper(&g_axis[j]); stopped = 1;
+                            }
+                        } else if (new_pos < axis_lower(&g_axis[j])) {
+                            if (cur_pos < axis_lower(&g_axis[j])) {
+                                if (new_pos < cur_pos) { new_pos = cur_pos; refused = 1; }
+                            } else {
+                                new_pos = axis_lower(&g_axis[j]); stopped = 1;
+                            }
+                        }
+                        if (stopped || refused) {
                             atomic_store_explicit(&g_interpolator.jog_active_req, 0,
                                                   memory_order_release);
                             g_interpolator.jog_axis_idx = -1;
-                            EventLogger_Push(SEVERITY_WARN, SOURCE_DRIVE, 0x000B, j,
-                                             "jog stopped at soft limit +");
-                        } else if (new_pos < g_axis[j].soft_limit_neg) {
-                            new_pos = g_axis[j].soft_limit_neg;
-                            atomic_store_explicit(&g_interpolator.jog_active_req, 0,
-                                                  memory_order_release);
-                            g_interpolator.jog_axis_idx = -1;
-                            EventLogger_Push(SEVERITY_WARN, SOURCE_DRIVE, 0x000B, j,
-                                             "jog stopped at soft limit -");
+                            EventLogger_Push(SEVERITY_WARN, SOURCE_DRIVE,
+                                             refused ? 0x0056 : 0x000B, j,
+                                             hi ? (refused ? "jog refused: already outside soft limit +"
+                                                           : "jog stopped at soft limit +")
+                                                : (refused ? "jog refused: already outside soft limit -"
+                                                           : "jog stopped at soft limit -"));
                         }
                     }
                     g_axis[j].current_cmd_pos       = new_pos;
@@ -1735,7 +1916,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 }
             }  // end while
 
-            overtravel_rt_output();
+            if(!is_first_run) overtravel_rt_output();
 
             // ---- 论文1 S10: 周期级计时累加 ----
             // @Context: 1ms Hard-RT Thread (EtherCAT)
@@ -1854,7 +2035,10 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                      || (g_interpolator.mpg_active != 0)
                                      // P0-1: JOG 停止下降沿补记 (见上 jog_stop_flush)
                                      || (jog_stop_flush > 0)
-                                     || (mpg_stop_flush > 0);
+                                     || (mpg_stop_flush > 0)
+                                     // 越程: trip 之后 is_moving=0 且 JOG/MPG/homing 均被清,
+                                     // 但本模块正在写制动/退限轨迹 — 不显式落盘则整段不可见。
+                                     || overtravel_moving();
             if (force_log) {
                 atomic_store_explicit(&g_sim_force_log, 0, memory_order_release);
             }
@@ -2008,14 +2192,11 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 for(int i=0;i<AXIS_NUM;i++){
                     if(!(rdy_now & (1u << i))) continue;   /* 未就绪轴不检测; 他轴故障不屏蔽本轴 */
                     if(g_axis[i].slave_count>=2&&g_axis[i].enable_sync_alarm){
-                        int slave_1=g_axis[i].slave_ids[0];
-                        int slave_2=g_axis[i].slave_ids[1];
-
+                        int slave_1=g_axis[i].slave_ids[0], slave_2=g_axis[i].slave_ids[1];
                         // v2 (2026-07-20): gantry 同步检测公式加 - homing_shift
-                        int32_t act_1=axis_pdo_read_pos(slave_1)-g_axis[i].home_offset[0]-g_axis[i].homing_shift[0];
-                        int32_t act_2=axis_pdo_read_pos(slave_2)-g_axis[i].home_offset[1]-g_axis[i].homing_shift[1];
-
-                        int32_t diff=abs(act_1-act_2);
+                        int64_t skew=rt_feedback(&g_axis[i],0)-rt_feedback(&g_axis[i],1);
+                        if(skew<0) skew=-skew;
+                        int32_t diff=skew>INT32_MAX?INT32_MAX:(int32_t)skew;
                         if(diff>g_axis[i].sync_max_err_pulse){
                            rt_log("同步异常！轴%d 从站%d与%d位置差%d超过最大误差%d", i, slave_1, slave_2, diff, g_axis[i].sync_max_err_pulse);
                            atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
@@ -2166,6 +2347,11 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         g_coord_mgr.current_g53_pos[j]=g_interpolator.current_pos[j];
                     else if(lt_now & (1u << j))
                         g_coord_mgr.current_g53_pos[j]=g_axis[j].current_cmd_pos;
+                    else if(atomic_load_explicit(&g_axis[j].home_offset_anchored,
+                                                  memory_order_relaxed))
+                        /* 参考点 (2026-12-03): 已锚定未使能的轴位置自锚定起即为实测值
+                         * (绝对式轴上电位置非零), 显示不再等到使能 */
+                        g_coord_mgr.current_g53_pos[j]=g_interpolator.current_pos[j];
                 }
                 if(!g_coord_mgr.active_tilt){
                     for(int j=0;j<AXIS_NUM;j++){
@@ -2268,7 +2454,77 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     g_axis[i].enable_wait_ms=0;
                 }
 
-                g_axis[i].cia_step_delay++;
+                if(is_first_run || (!fresh_positions && g_axis[i].cia_step<3)){
+                    for(int s=0;s<nsl;s++){
+                        int sid=g_axis[i].slave_ids[s];
+                        axis_pdo_write(sid,CW_SHUTDOWN,axis_pdo_read_pos(sid));
+                    }
+                    g_axis[i].cia_step=0;
+                    g_axis[i].cia_step_delay=0;
+                    g_axis[i].is_enabled=0;
+                    continue;
+                }
+                int prior_step=g_axis[i].cia_step;
+                int first_enable=prior_step==2 && g_axis[i].cia_step_delay==0;
+                if(g_axis[i].cia_step_delay<INT32_MAX-1) g_axis[i].cia_step_delay++;
+
+                /* 参考点 (2026-12-03): SMC_SetReference 重标请求 — 轴循环内执行, 同一周期先改
+                 * 偏移再写 PDO, 指令脉冲逐脉冲不变 (纯坐标重标, 无物理影响)。
+                 *   lp_base: 仅在 case 3 保持中取当前指令位。
+                 *   同一个 Δ 加到每个从站的 homing_shift → PDO 目标不变,
+                 *   主从逻辑偏差保持 (同步监控不被致盲)。home_offset 不动 (CLAUDE.md 红线)。
+                 * @Danger: 仅四则/比较/整数转换, 无 math.h/malloc/printf/IO。 */
+                int pending_ref=1;
+                if(atomic_load_explicit(&g_axis[i].ref_set_req,memory_order_acquire)==1 &&
+                   atomic_compare_exchange_strong_explicit(&g_axis[i].ref_set_req,&pending_ref,4,
+                                                           memory_order_acq_rel,memory_order_acquire)){
+                    int quiet = fresh_positions && !has_err && disabled_sub<0 && axis_pair_aligned(i) &&
+                                g_axis[i].cia_step==3 && g_axis[i].cia_step_delay>1 &&
+                                !atomic_load_explicit(&g_axis[i].position_blocked,memory_order_acquire) &&
+                                atomic_load_explicit(&g_interpolator.is_moving,memory_order_relaxed)==0
+                             && g_interpolator.homing_state!=1 && g_interpolator.homing_state!=2
+                             && g_interpolator.safe_lift_state==0
+                             && g_interpolator.jog_axis_idx!=i
+                             && g_interpolator.mpg_active==0
+                             && !g_axis[i].hold_fixed
+                             && atomic_load_explicit(&g_sys_alarm_state,memory_order_relaxed)==0
+                             && !overtravel_locked() && !overtravel_moving()
+                             && g_axis[i].pulse_per_unit>1e-6;
+                    if(!quiet){
+                        atomic_store_explicit(&g_axis[i].ref_set_req,3,memory_order_release);
+                    }else{
+                        double ppu=g_axis[i].pulse_per_unit;
+                        double np=g_axis[i].ref_set_pos*ppu;
+                        double cp=g_axis[i].current_cmd_pos*ppu;
+                        int valid=np>=INT32_MIN && np<=INT32_MAX && cp>=INT32_MIN && cp<=INT32_MAX;
+                        int64_t lp_new=valid?(int64_t)(np>=0?np+0.5:np-0.5):0;
+                        int64_t lp_base=valid?(int64_t)(cp>=0?cp+0.5:cp-0.5):0;
+                        int64_t dd=lp_base-lp_new;
+                        for(int s=0;s<nsl;s++){
+                            int64_t shift=g_axis[i].homing_shift[s]+dd;
+                            int64_t offset=g_axis[i].home_offset[s]+shift;
+                            if(shift<INT32_MIN || shift>INT32_MAX || offset<INT32_MIN ||
+                               offset>INT32_MAX || offset==PS_TODO_I ||
+                               !axis_span_fits(&g_axis[i],offset+(s?g_axis[i].standby_trim:0))) valid=0;
+                        }
+                        if(!valid){
+                            atomic_store_explicit(&g_axis[i].ref_set_req,3,memory_order_release);
+                        }else{
+                            atomic_store_explicit(&g_axis[i].referenced,0,memory_order_release);
+                            for(int s=0;s<nsl;s++){
+                                g_axis[i].homing_shift[s]+=dd;
+                                g_axis[i].ref_set_result[s]=g_axis[i].home_offset[s]
+                                                           +g_axis[i].homing_shift[s];
+                            }
+                            g_axis[i].current_cmd_pos=g_axis[i].ref_set_pos;
+                            g_interpolator.current_pos[i]=g_axis[i].ref_set_pos;
+                            g_interpolator.target_pos[i]=g_axis[i].ref_set_pos;
+                            g_interpolator.start_pos[i]=g_axis[i].ref_set_pos;
+                            overtravel_rt_reanchor(i);
+                            atomic_store_explicit(&g_axis[i].ref_set_req,2,memory_order_release);
+                        }
+                    }
+                }
 
                 int32_t output_cw=CW_ENABLE_OP;
 
@@ -2379,7 +2635,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     }
 
                     if(g_axis[i].cia_step_delay==1){
-                        int64_t primary_pulse = (int64_t)axis_pdo_read_pos(g_axis[i].slave_ids[0])
+                        int64_t primary_pulse = (int64_t)g_axis[i].enable_hold[0]
                                               - (int64_t)g_axis[i].home_offset[0]
                                               - (int64_t)g_axis[i].homing_shift[0];
 
@@ -2390,6 +2646,9 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         if(!g_interpolator.is_moving) {
                             g_interpolator.current_pos[i] = g_axis[i].current_cmd_pos;
                         }
+                        /* 越程: 该锚定把指令位跳到实际位置 — 速度包络守护须同步重锚定 (否则误报
+                         * 0x0062); 越程锁定中则让该轴保持在反馈位, 不再回到过期的制动终点。 */
+                        overtravel_rt_reanchor(i);
                         /* 故障后重新使能且插补器刹停在段中: 撤销使能期间轴可能已被外力挪动,
                          * 此时追随插补器冻结位 = 上电瞬间跳回。指令位固定在重锚定值,
                          * 直到运动恢复 (报警复位会先把两侧位置重新同步)。 */
@@ -2416,8 +2675,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         && g_interpolator.homing_method_in_use != 35) {
                         g_axis[i]._follow_err_timer = 0;
                     } else {
-                        int32_t follow_err=axis_pdo_read_follow_err(g_axis[i].slave_ids[0]);
-                        int32_t abs_err=follow_err<0?-follow_err:follow_err;
+                        int32_t abs_err=axis_peak_follow_error(i);
                         if(abs_err>FOLLOW_ERR_MAX_PULSE){
                             rt_log("[跟随误差] %s 硬限超差 %d 脉冲",g_axis[i].axis_name,abs_err);
                             g_interpolator.is_moving = 0;
@@ -2489,8 +2747,27 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     default:
                     g_axis[i].cia_step=0;
                     g_axis[i].cia_step_delay=0;
+                    output_cw=CW_SHUTDOWN;
                     break;
                 }
+
+                /* During every handshake hold each side's first enable sample.
+                 * On entry to normal CSP retain only the accepted differential.
+                 * The same path covers fault reset and bus recovery. */
+                int32_t staged[MAX_SLAVES_PER_AXIS];
+                int entering=prior_step==2 || (prior_step==3 && g_axis[i].cia_step_delay==1);
+                if(output_cw==CW_ENABLE_OP){
+                    int valid=entering ? (fresh_positions && rt_enable_positions(i,first_enable,staged))
+                                       : rt_motion_targets(&g_axis[i],staged);
+                    if(!valid){
+                        rt_position_latch(i);
+                        output_cw=CW_SHUTDOWN;
+                    }else if(entering){
+                        atomic_store_explicit(&g_axis[i].position_blocked,0,memory_order_release);
+                    }
+                }
+                if(output_cw!=CW_ENABLE_OP)
+                    for(int s=0;s<nsl;s++) staged[s]=axis_pdo_read_pos(g_axis[i].slave_ids[s]);
 
                 /* 就绪 / 锁存掩码汇总 */
                 if(g_axis[i].cia_step!=3){
@@ -2514,17 +2791,36 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     continue;
                 }
 
+                /* 软限位 RT 后备检查 (2026-12-03): 只在程序插补期间 (is_moving) 检查即将下发的
+                 * 指令位; 边沿触发 — 从界内跨到界外才报警, 已在界外 (静止时收紧限位 / 报警
+                 * 复位后往回走 / 越程退让) 不重复报警。软限位从不生效变为生效的第一周期只
+                 * 置状态。回零/手轮/点动/抬升各有自己的检查, 不走这里。
+                 * @Danger: 仅比较 + 原子写 + 常量串事件, 无 math.h/malloc/printf。 */
+                if (axis_sl_active(&g_axis[i])) {
+                    double lo = axis_lower(&g_axis[i]), hi = axis_upper(&g_axis[i]);
+                    double tol = (g_axis[i].pulse_per_unit > 1e-6)
+                               ? 1.0 / g_axis[i].pulse_per_unit : 1e-6;
+                    double cp = g_axis[i].current_cmd_pos;
+                    int out = (cp > hi + tol) || (cp < lo - tol);
+                    if (g_axis[i].sl_armed && out && !g_axis[i].sl_outside
+                        && atomic_load_explicit(&g_interpolator.is_moving,
+                                                memory_order_relaxed)) {
+                        atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
+                        EventLogger_Push(SEVERITY_ALARM, SOURCE_RT, 0x0024, i,
+                                         "soft limit crossed (RT backup check)");
+                    }
+                    g_axis[i].sl_outside = (uint8_t)out;
+                    g_axis[i].sl_armed = 1;
+                } else {
+                    g_axis[i].sl_armed = 0;
+                }
+
                 for(int s=0;s<g_axis[i].slave_count;s++){
                     int slave_id=g_axis[i].slave_ids[s];
-                    /* round-half-away-from-zero 不走 libm: 硬 RT 线程禁止 round()/math.h (libcall → 上下文切换) */
-                    double _pos_pulse=g_axis[i].current_cmd_pos*g_axis[i].pulse_per_unit;
-                    int32_t logical_pulse=(int32_t)(_pos_pulse>=0.0?_pos_pulse+0.5:_pos_pulse-0.5);
-                    /* v2 (2026-07-20): home_offset 严格常量化, homing 后偏移独立到 homing_shift.
-                     * 公式: phys = logical + home_offset (常量) + homing_shift (可变)
-                     * 数学等价 v1 (改 home_offset), 但消除 RT/Non-RT race (Non-RT 改 homing_shift
-                     * 时, current_cmd_pos 已 = 0, PDO 输出连续无跳变). */
-                    int32_t phys_pos_to_send=logical_pulse+g_axis[i].home_offset[s]
-                                                      +g_axis[i].homing_shift[s];
+                    int32_t phys_pos_to_send=staged[s];
+                    if(g_sim_mode && (first_enable || (prior_step==3 && g_axis[i].cia_step_delay==2)))
+                        rt_log("[sim-enable] axis=%d side=%d cw=%d actual=%d target=%d",i,s,output_cw,
+                               axis_pdo_read_pos(slave_id),phys_pos_to_send);
                     axis_pdo_write(slave_id,output_cw,phys_pos_to_send);
                 }
             }
@@ -2583,7 +2879,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     for (int i = 0; i < AXIS_NUM; i++) {
                         for (int s = 0; s < g_axis[i].slave_count; s++) {
                             axis_pdo_write(g_axis[i].slave_ids[s], CW_SWITCH_ON,
-                                           g_axis[i].sim_target_pos);
+                                           axis_pdo_read_pos(g_axis[i].slave_ids[s]));
                         }
                     }
                     if (++sim_shutdown_counter >= 5) {
@@ -2597,7 +2893,7 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         for (int s = 0; s < g_axis[i].slave_count; s++) {
                             int slave_id = g_axis[i].slave_ids[s];
                             axis_pdo_write(slave_id, CW_SHUTDOWN,
-                                           g_axis[i].sim_target_pos);
+                                           axis_pdo_read_pos(slave_id));
                             uint16_t sw = axis_pdo_read_sw(slave_id);
                             if ((sw & SW_MASK) != SW_SHUTDOWN_RDY) all_back = 0;
                         }
@@ -3030,6 +3326,20 @@ void ecat_bringup(char *ifname)
     }
     int sdo_fail = 0;
 
+    /* 限位来源用到伺服 di/nl/pl 的受保护方向时, TxPDO 追加 0x60FD 数字输入字作第 4 项;
+     * 其余机器保持 3 项, IOmap 字节布局不变 (驱动器不接受该映射 → 下方回读校验拒启)。 */
+    int with_limit_word = 0;
+    {
+        const LimitSrcCfg_t (*cfg)[2] = *limit_map_runtime();
+        for (int a = 0; a < AXIS_NUM && !with_limit_word; ++a)
+            for (int d = 0; d < 2; ++d)
+                if (cfg[a][d].configured && cfg[a][d].stop_distance > 0 && !limit_is_gl10(cfg[a][d].input)) {
+                    with_limit_word = 1;
+                    break;
+                }
+    }
+    atomic_store_explicit(&g_servo_pdo_has_limit_word, with_limit_word, memory_order_release);
+
     // TxPDO 重映射：添加 0x60F4 跟随误差到 PDO 输入（必须在 config_map_group 之前）
     for(int i=0;i<AXIS_NUM;i++){
         for(int s=0;s<g_axis[i].slave_count;s++){
@@ -3057,16 +3367,19 @@ void ecat_bringup(char *ifname)
             // 清空映射对象 0x1A00
             sdo_fail |= ecat_sdo_write_verify(slave,0x1A00,0x00,&zero,1);
 
-            // 写入三条映射：状态字(16bit) + 实际位置(32bit) + 跟随误差(32bit)
+            // 写入映射：状态字(16bit) + 实际位置(32bit) + 跟随误差(32bit) [+ 数字输入字(32bit)]
             uint32_t map_sw   =0x60410010;
             uint32_t map_pos  =0x60640020;
             uint32_t map_ferr =0x60F40020;
+            uint32_t map_lword=0x60FD0020;
             sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x01,&map_sw,4);
             sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x02,&map_pos,4);
             sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x03,&map_ferr,4);
+            if (with_limit_word)
+                sdo_fail |= ecat_sdo_write_only(slave,0x1A00,0x04,&map_lword,4);
 
             // 设置映射条目数
-            uint8_t map_cnt=3;
+            uint8_t map_cnt = with_limit_word ? 4 : 3;
             sdo_fail |= ecat_sdo_write_verify(slave,0x1A00,0x00,&map_cnt,1);
 
             // 绑定到 TxPDO 分配
@@ -3081,9 +3394,12 @@ void ecat_bringup(char *ifname)
             sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x01,&map_sw,4);
             sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x02,&map_pos,4);
             sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x03,&map_ferr,4);
+            if (with_limit_word)
+                sdo_fail |= ecat_sdo_read_verify(slave,0x1A00,0x04,&map_lword,4);
             sdo_fail |= ecat_sdo_read_verify(slave,0x1C13,0x01,&pdo_idx,2);
 
-            printf("[PDO] 从站%d TxPDO: 0x6041+0x6064+0x60F4 (%s)\n", slave,
+            printf("[PDO] 从站%d TxPDO: 0x6041+0x6064+0x60F4%s (%s)\n", slave,
+                   with_limit_word ? "+0x60FD" : "",
                    (sdo_fail != slave_fail0) ? "校验失败" : "校验通过");
         }
     }
@@ -3104,6 +3420,26 @@ void ecat_bringup(char *ifname)
         fprintf(stderr, "[GL10] Configured limit input could not be verified; aborting before OP.\n");
         ecx_close(&ctx);
         exit(EXIT_FAILURE);
+    }
+    /* 伺服来源的限位 (di/nl/pl): 每个受保护方向的来源站必须是伺服站, 且 TxPDO 确实带上了
+     * 0x60FD (Ibytes >= 14)。IOmap 连续布局, 缺这一项时读字节 10-13 读到的是邻站。 */
+    {
+        const LimitSrcCfg_t (*cfg)[2] = *limit_map_runtime();
+        for (int a = 0; a < AXIS_NUM; ++a) {
+            for (int d = 0; d < 2; ++d) {
+                const LimitSrcCfg_t *c = &cfg[a][d];
+                if (!c->configured || c->stop_distance <= 0 || limit_is_gl10(c->input)) continue;
+                int sid = c->slave;
+                if (sid < 1 || sid > ctx.slavecount ||
+                    strcmp(ecat_slave_role_name(sid), "IO") == 0 ||
+                    ctx.slavelist[sid].Ibytes < PDO_SERVO_INPUT_BYTES_LIMIT) {
+                    fprintf(stderr, "[overtravel] %s %s: servo station %d carries no 0x60FD input word; aborting before OP.\n",
+                            g_axis[a].axis_name, d ? "negative" : "positive", sid);
+                    ecx_close(&ctx);
+                    exit(EXIT_FAILURE);
+                }
+            }
+        }
     }
     ecx_configdc(&ctx);
 

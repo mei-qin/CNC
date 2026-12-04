@@ -89,6 +89,7 @@ typedef struct {
     int    rot_wrap_enable;
     /* 龙门同步报警 (双驱轴生效) */
     int    gs_tol_pulse;
+    int    gs_enable_tol; /* -1 absent, otherwise maximum allowed skew before enable */
     int    gs_max_err_pulse;
     int    gs_err_time_ms;
     /* 回零 (v1.5: m35 = 回 WCS 零点运动) */
@@ -97,6 +98,11 @@ typedef struct {
     int    hm_direction;
     int    hm_timeout_ms;
     double hm_speed;            /* 回零速度 mm/s; >0 固定值, 0 = 轴 max_speed */
+    /* 参考点 (2026-12-03): ref_type 0=上电锚定 (G53 零点 = 上电位置, 现状)
+     *   1=绝对式 (档案存编码器零位, G53 跨断电固定, 上电做行程校验)。
+     * ref_offset[s]: 从站 s 在 G53 零点处的编码器原始计数, PS_TODO_I = 未标定。 */
+    int    ref_type;
+    int    ref_offset[MAX_SLAVES_PER_AXIS];
 } ProfileAxis_t;
 
 /* ---- 全局档案 ---- */
@@ -224,6 +230,11 @@ void param_store_notify_homing_all(const char *order, int auto_on_init);
 
 /* MPG 手轮 (2026-12-02): SMC_MpgConfigure 钩子 — vel_mode/accel_fraction 写入即存 */
 void param_store_notify_mpg(int vel_mode, double accel_fraction);
+
+/* 参考点 (2026-12-03): SMC_SetReference 钩子 — 生效零位 (每从站) 写入即存 + 审计。
+ * 未用到的从站位传 PS_TODO_I。
+ * @return 0=已存或无变化, -1=sim 拒绝落盘 (影子已更新), -2=I/O 失败, -3=轴不在档案中 */
+int param_store_notify_reference(char axis_letter, int off0, int off1);
 
 /* 档案文件路径 (env SMC_MACHINE_PROFILE → ./machine_profile.ini); 测试/诊断用 */
 const char *param_store_path(void);

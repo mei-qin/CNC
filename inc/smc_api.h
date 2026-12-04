@@ -37,6 +37,11 @@ int SMC_ConfigAxisTopology(const char* axis_name, int is_dual_drive, int master_
 // 2.配置轴的软件限位参数
 int SMC_ConfigSoftLimit(char axis_letter, int enable, double neg_limit_mm, double pos_limit_mm);
 
+// 2.0.1 参考点 (2026-12-03): 参考点类型与档案零位 (初始化阶段, SMC_InitAndStart 之前调)。
+//   type 0=上电锚定 (现状) 1=绝对式; off0/off1 = 各从站在 G53 零点处的编码器原始计数,
+//   PS_TODO_I = 未标定。返回 0=成功, -1=轴未配置或 type 非法
+int SMC_ConfigAxisReference(char axis_letter, int type, int off0, int off1);
+
 // 2.1 P0: 配置旋转轴 G90 最短路径解缠绕 (wrap-to-nearest)
 // 仅对 axis_type==1 的轴有意义; 线性轴调用返回 -1
 int SMC_ConfigRotWrapEnable(char axis_letter, int enable);
@@ -564,17 +569,8 @@ int SMC_ConfigHomingAll(const char *order_letters);
 // 返回: 0=ok, -1=参数非法/运行中, -2=未配置的轴
 int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init);
 
-// B2 (2026-07-23): 配置双驱龙门轴 pre-align 锚定前预对中参数
-// 触发条件: axis_homing 双驱分支 step⑤ 前, 若 |p_master - p_slave| > tol_pulse
-//          则先走 CSP 临时对中运动到 (p_m+p_s)/2, 收敛后再触发 CiA402 homing
-// 解决痛点: method 35 软件法把当前位置标为零, 若主从存在静态机械差,
-//          该差会被永久固化到 homing_shift, 导致龙门梁"先天歪斜" + gantry_sync 误报
-// 配置时序: 必须在 SMC_InitAndStart 之前调 (与 SMC_ConfigHoming 同语义)
-//
-// axis_letter:  轴字母 (必须是 slave_count==2 双驱轴)
-// tol_pulse:    触发阈值脉冲数 (0=跳过 pre-align; 推荐值 = pulse_per_mm × 0.05mm)
-// timeout_ms:   pre-align 收敛超时 [500, 30000], 默认 3000; 超时则 FAULT + event 0x000D
-// 返回: 0=ok, -1=轴未配置/单驱轴/运行中/参数非法
+// 双驱使能与回零偏差检查。超差拒绝，普通回零不自动对中。
+// 档案上限与运行同步容差同时有效。timeout_ms 为旧接口兼容参数。
 int SMC_ConfigGantryAlign(char axis_letter, int32_t tol_pulse, int timeout_ms);
 
 // 单轴回零 (异步, 立即返回)
@@ -607,6 +603,29 @@ int SMC_CancelHoming(void);
 //   *out_progress_pct: 进度 0.0-1.0 (HomeAll 模式按轴数计算)
 // 返回: 0=ok, -1=未配置
 int SMC_GetHomingState(int *out_state, int *out_axis_idx, double *out_progress_pct);
+
+// =======================================================
+// 参考点 (2026-12-03) — 绝对式编码器轴的 G53 建立与门控
+// =======================================================
+// "告诉系统这个轴在哪": g53_pos 为该轴当前的 G53 坐标, 0 即"当前位置设为 G53 零点"。
+// 标定与参考丢失后的重新采纳共用。重标在 RT 周期内完成 (指令脉冲不变), 生效零位
+// (每从站) 写入档案, 该轴置为已建立参考 (仍要求软限位已启用)。仅 ref_type=1 的轴可用。
+// 返回: 0=成功, -1=前置条件不满足 (运行中/冲突/报警/越程/未锚定/轴未配置),
+//       -3=RT 拒绝 (轴忙), -4=给定位置非法或在该轴软限位外,
+//       -5=未启用软限位 (零位已存, 但不置为已建立参考; 启用后需再次下发),
+//       -6=非绝对式轴，-7=保存失败，参考无效，需重新标定
+int SMC_SetReference(char axis_letter, double g53_pos);
+
+// 逐轴参考点状态查询 (out 数组长度 AXIS_NUM, 轴下标 = 房间号)。返回 0=成功
+int SMC_GetReference(SmcRefState_t out[AXIS_NUM]);
+
+// 上电参考校验: 逐轴判定绝对式轴是否建立参考 (SMC_InitAndStart 内部调用, 须早于
+// 自动回零)。未建立参考不置系统报警 — 它是状态, 经逐轴状态 (快照 v7 / GET_REFERENCE) 暴露。
+void SMC_ReferenceValidateAll(void);
+
+// sim-only 测试钩子: 绕过 SMC_ConfigSoftLimit 的静止闸门直接写软限位 — 验证 RT 每周期后备
+// 检查 (入队检查已覆盖所有自然路径, 没有别的办法让程序运动在途中越界)。非 sim 返回 -2。
+int SMC_SimForceSoftLimit(char axis_letter, int enable, double neg_limit_mm, double pos_limit_mm);
 
 
 // =======================================================

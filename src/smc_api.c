@@ -101,6 +101,79 @@ int SMC_GetAxisStatus(SmcGetAxisStatusRes *out)
 }
 
 // 启动日志: 逐轴使能结果 (故障轴在此点名, 不阻塞启动)
+/* 参考点 (2026-12-03) 上电校验余量: 硬限位开关在软限位之外, 轴可能停在软限位略外。 */
+#define REF_RANGE_MARGIN_LINEAR 20.0   /* mm */
+#define REF_RANGE_MARGIN_ROTARY 10.0   /* deg */
+
+// 上电参考校验 (2026-12-03): 逐轴判定绝对式轴是否建立参考。
+//   未标定 / 未启用软限位 / 上电位置越界 → 不建立 (WARN / ALARM 事件); 越界意味着档案零位、
+//   驱动器绝对式配置或编码器数据至少一项不对, 此时 G53 不可信, 程序被门控挡住。
+//   通过 → referenced=1, 之后的软限位与程序运动均以这个 G53 为准。
+// @Context: Non-RealTime Background Thread (SMC_InitAndStart 内, 须早于自动回零)
+// @Thread-Safety: 等 home_offset_anchored (acquire) 后读 RT 首周期发布的 ref_powerup_pos。
+void SMC_ReferenceValidateAll(void)
+{
+    /* 等 RT 首周期锚定 (上限 3s; 总线未起则等不到 → 绝对式轴保持未建立参考) */
+    for (int w = 0; w < 300; w++) {
+        int pending = 0;
+        for (int i = 0; i < AXIS_NUM; i++)
+            if (g_axis[i].slave_count > 0 && g_axis[i].ref_type == 1
+                && atomic_load_explicit(&g_axis[i].home_offset_anchored,
+                                        memory_order_acquire) == 0) pending = 1;
+        if (!pending) break;
+        osal_usleep(10000);
+    }
+
+    for (int i = 0; i < AXIS_NUM; i++) {
+        AxisCtrl_t *ax = &g_axis[i];
+        if (ax->slave_count <= 0 || ax->ref_type != 1) continue;
+        char msg[SMC_EVENT_MSG_LEN];
+        if(!atomic_load_explicit(&ax->home_offset_anchored,memory_order_acquire) ||
+           !SMC_IsServoAxisReady(i) || atomic_load(&ax->position_blocked)) continue;
+        double pos = ax->ref_powerup_pos;
+
+        /* 事件消息定长 64B (SMC_EVENT_MSG_LEN): 只放可判读的短句, 明细走 printf */
+        if (!ax->ref_calibrated) {
+            snprintf(msg, sizeof(msg), "ref not calibrated: %.8s (use SetReference)",
+                     ax->axis_name);
+            EventLogger_Push(SEVERITY_WARN, SOURCE_DRIVE, 0x0055, i, msg);
+            printf("[SMC_API] %s, power-up pos %.3f\n", msg, pos);
+            continue;
+        }
+        if (!ax->enable_soft_limit) {
+            snprintf(msg, sizeof(msg), "ref no soft limits: %.8s (not referenced)",
+                     ax->axis_name);
+            EventLogger_Push(SEVERITY_WARN, SOURCE_DRIVE, 0x0055, i, msg);
+            printf("[SMC_API] %s, power-up pos %.3f\n", msg, pos);
+            continue;
+        }
+        double margin = (ax->axis_type == 1) ? REF_RANGE_MARGIN_ROTARY : REF_RANGE_MARGIN_LINEAR;
+        if (!(pos >= ax->soft_limit_neg - margin && pos <= ax->soft_limit_pos + margin)) {
+            snprintf(msg, sizeof(msg), "ref check FAILED: %.8s pos %.3f outside SL",
+                     ax->axis_name, pos);
+            EventLogger_Push(SEVERITY_ALARM, SOURCE_DRIVE, 0x0055, i, msg);
+            printf("[SMC_API] %s [%.1f, %.1f] (+/-%.1f)\n", msg,
+                   ax->soft_limit_neg, ax->soft_limit_pos, margin);
+            continue;
+        }
+
+        /* RT has already checked both sides before enabling. */
+        if(ax->slave_count==2){
+            int tol=axis_skew_limit(ax,g_homing_cfg.axis[i].gantry_align_tol_pulse);
+            int64_t tilt=ax->ref_powerup_tilt;
+            printf("[SMC_API] %s master-slave logical offset %lld pulse (enable tol %d)\n",
+                   ax->axis_name,(long long)tilt,tol);
+            double secondary=pos-(double)tilt/ax->pulse_per_unit;
+            if(tilt>tol || tilt<-(int64_t)tol || secondary<ax->soft_limit_neg-margin ||
+               secondary>ax->soft_limit_pos+margin) continue;
+        }
+        atomic_store_explicit(&ax->referenced, 1, memory_order_release);
+        snprintf(msg, sizeof(msg), "ref established: %.8s pos %.3f", ax->axis_name, pos);
+        EventLogger_Push(SEVERITY_INFO, SOURCE_DRIVE, 0x0055, i, msg);
+        printf("[SMC_API] %s\n", msg);
+    }
+}
+
 static void smc_servo_report(void)
 {
     uint32_t cfg = atomic_load_explicit(&g_servo_config_mask, memory_order_acquire);
@@ -123,6 +196,24 @@ static void smc_reject_servo(int axis_idx, const char *what)
 {
     printf("[SMC_API] %s (axis=%d)\n", what, axis_idx);
     EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0046, axis_idx, what);
+}
+
+// 参考点 (2026-12-03): 运动请求因轴未建立参考被拒 (程序启动 / push / 回零 / 抬升 / 设工件零点)。
+// 未建立参考不置系统报警 — 它是逐轴状态, 经快照 v7 / GET_REFERENCE 暴露。
+static void smc_reject_unreferenced(int axis_idx, const char *what)
+{
+    printf("[SMC_API] %s (axis=%d)\n", what, axis_idx);
+    EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004C, axis_idx, what);
+}
+
+// 运行期改配置被越程保护拒绝: 组制动预算取自 max_speed/max_dec/max_jerk/pulse_per_unit,
+// 启动后不可变。事件给上位机一条可读原因 (之前只静默返回 -1)。
+static int smc_reject_armed(char axis_letter, const char *what)
+{
+    printf("[SMC_API] %s rejected: overtravel protection is armed, restart required\n", what);
+    EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT,
+                     toupper((unsigned char)axis_letter), what);
+    return -1;
 }
 
 // sim 测试钩子: SIM_BOOT_FAULT_MS=N → N ms 后自动撤销 SIM_BOOT_FAULT 的注入
@@ -189,6 +280,26 @@ int SMC_InitAndStart(const char *netif_name)
     // 而 sim_cia_advance 对未初始化状态返回原值, 状态机永久卡死。
     if (g_sim_mode) {
         sim_drive_init_all();
+        /* 参考点 sim 钩子 (2026-12-03): SIM_BOOT_ENCODER="X=-300000,Y=-12000,Y2=-9000" —
+         * 各电机上电时的编码器计数 (轴字母后加 2 = 双驱轴从驱), 模拟断电重启时轴在别处。
+         * 配合档案 ref_type=1 + ref_offset 验证 G53 跨断电固定。 */
+        {
+            char enc_buf[256];
+            const char *boot_enc = getenv("SIM_BOOT_ENCODER");
+            if (!boot_enc) boot_enc = "";
+            strncpy(enc_buf, boot_enc, sizeof(enc_buf) - 1);
+            enc_buf[sizeof(enc_buf) - 1] = '\0';
+            for (char *tok = strtok(enc_buf, ","); tok; tok = strtok(NULL, ",")) {
+                char *eq = strchr(tok, '=');
+                if (!eq || !tok[0]) continue;
+                *eq = '\0';
+                int a = axis_lookup(tok[0]);
+                int sub = (tok[1] >= '1' && tok[1] <= '9') ? (tok[1] - '1') : 0;
+                long v = strtol(eq + 1, NULL, 10);
+                if (a < 0 || sim_drive_set_boot_pos(a, sub, (int32_t)v) != 0)
+                    printf("[SMC_API] SIM_BOOT_ENCODER: '%s' 越界, 忽略\n", tok);
+            }
+        }
         /* sim 测试钩子: 环境变量 SIM_BOOT_FAULT="Z" 或 "X,Z" — 指定轴的电机开机即处于故障,
          * 验证"故障轴不阻塞上电、其余轴正常使能、故障上报、System.Reset 后恢复" */
         const char *boot_fault = getenv("SIM_BOOT_FAULT");
@@ -306,6 +417,9 @@ int SMC_InitAndStart(const char *netif_name)
     // 调 axis_homing_multi 阻塞当前 init 线程, 完成或 FAULT 后返回
     // 失败时进 alarm (axis_homing_multi 内部已设), SMC_InitAndStart 仍返回 0
     //   (上电成功 ≠ 回零成功, 操作员据 alarm 状态判断是否介入)
+    /* 参考点 (2026-12-03): 上电校验须早于自动回零 — 回零门控要求待回零轴已建立参考 */
+    SMC_ReferenceValidateAll();
+
     if (g_homing_cfg.enabled && g_homing_cfg.auto_on_init == 1) {
         printf("[SMC_API] auto_on_init=1, 触发自动回零 (%d 轴顺序)\n",
                g_homing_cfg.order_count);
@@ -403,7 +517,7 @@ void SMC_Close(void)
 //                    （生产场景：rpc_server 启动时硬编码 5 轴 fallback，CAM 启动后
 //                     通过 RPC 覆盖同一批轴的 master/slave 配置）
 int SMC_ConfigAxisTopology(const char* axis_name, int is_dual_drive, int master_id, int slave_id){
-    if (overtravel_enabled()) return -1;
+    if (overtravel_enabled()) return smc_reject_armed(axis_name ? axis_name[0] : '?', "ConfigAxisTopology");
     if(axis_name == NULL || axis_name[0] == '\0') {
         printf("[SMC_API] 轴名不能为空！\n");
         return -1;
@@ -481,12 +595,86 @@ int SMC_ConfigAxisTopology(const char* axis_name, int is_dual_drive, int master_
     return 0;
 }
 
+// 参考点 (2026-12-03): 参考点类型与档案零位。
+//   绝对式轴: 已标定 → RT 首周期用档案零位作 home_offset, G53 跨断电固定;
+//             未标定 → RT 首周期退回上电锚定, 且上电后不建立参考 (待 SMC_SetReference)。
+// @Context: Non-RealTime Background Thread (初始化阶段, SMC_InitAndStart 之前调)
+// @Safe: 只写 g_axis 的初始化期字段; 此刻 RT 线程尚未启动, 无并发。
+int SMC_ConfigAxisReference(char axis_letter, int type, int off0, int off1){
+    int idx = axis_lookup(axis_letter);
+    if (idx < 0) {
+        printf("[SMC_API] ConfigAxisReference 轴 '%c' 未配置\n",
+               toupper((unsigned char)axis_letter));
+        return -1;
+    }
+    if (type != 0 && type != 1) {
+        printf("[SMC_API] ConfigAxisReference %s: ref_type=%d 非法 (0 或 1)\n",
+               g_axis[idx].axis_name, type);
+        return -1;
+    }
+    int n = g_axis[idx].slave_count;
+    if(type==1 && n==2 && ((off0==PS_TODO_I)!=(off1==PS_TODO_I))){
+        fprintf(stderr,"[reference] %c incomplete pair calibration\n",axis_letter);
+        return -1;
+    }
+    int ok = (type == 1 && n >= 1 && off0 != PS_TODO_I && (n < 2 || off1 != PS_TODO_I));
+    g_axis[idx].ref_type       = type;
+    g_axis[idx].ref_calibrated = ok ? 1 : 0;
+    if (ok) {
+        g_axis[idx].ref_offset[0] = off0;
+        g_axis[idx].ref_offset[1] = (n >= 2) ? off1 : off0;
+    }
+    printf("[SMC_API] %s: reference type=%d (%s)\n", g_axis[idx].axis_name, type,
+           ok ? "calibrated, profile offsets" : (type == 1 ? "not calibrated" : "power-up anchor"));
+    return 0;
+}
+
+// 2026-12-03: 全机静止 (改软限位的前置条件) — 程序未运行、轨迹已完、无点动/手轮/回零/抬升
+static int smc_motion_standstill(void)
+{
+    return !g_parser_ctrl.is_running && is_trajectory_finished()
+        && (g_interpolator.homing_state == 0 || g_interpolator.homing_state == 3)
+        && g_interpolator.safe_lift_state == 0
+        && atomic_load_explicit(&g_interpolator.jog_active_req, memory_order_acquire) == 0
+        && !g_interpolator.mpg_active;
+}
+
 int SMC_ConfigSoftLimit(char axis_letter, int enable, double neg_limit_mm, double pos_limit_mm){
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
         printf("[SMC_API] 轴 '%c' 未配置，无法设置软限位！\n", toupper((unsigned char)axis_letter));
         return -1;
     }
+    /* 2026-12-03: 入参校验 + 运动中拒绝 (运动途中改限位会让在途段失去保护, 也让 RT 后备
+     * 检查误报)。不要求当前位置落在新限位内 — 静止时收紧限位是允许的。 */
+    if (enable && (!(neg_limit_mm < pos_limit_mm)
+                   || !isfinite(neg_limit_mm) || !isfinite(pos_limit_mm))) {
+        printf("[SMC_API] ConfigSoftLimit %c: neg=%f 必须 < pos=%f 且为有限值\n",
+               toupper((unsigned char)axis_letter), neg_limit_mm, pos_limit_mm);
+        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT,
+                         toupper((unsigned char)axis_letter),
+                         "soft limit rejected: neg must be < pos and finite");
+        return -1;
+    }
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigSoftLimit %c: 运动中, 拒绝修改\n",
+               toupper((unsigned char)axis_letter));
+        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT,
+                         toupper((unsigned char)axis_letter),
+                         "soft limit rejected: machine is moving");
+        return -1;
+    }
+    AxisCtrl_t *a=&g_axis[idx];
+    if(enable && a->ref_type==1 && atomic_load(&a->home_offset_anchored)){
+        double lo=neg_limit_mm*a->pulse_per_unit, hi=pos_limit_mm*a->pulse_per_unit;
+        int64_t trim=atomic_load(&a->standby_trim);
+        if(hi-lo<=(trim<0?-trim:trim)) return -1;
+        for(int s=0;s<a->slave_count;s++){
+            int64_t offset=(int64_t)a->home_offset[s]+a->homing_shift[s]+(s?trim:0);
+            if(!axis_interval_fits(lo,hi,offset)) return -1;
+        }
+    }
+    if(!enable && a->ref_type==1) atomic_store(&a->referenced,0);
     g_axis[idx].enable_soft_limit = enable;
     g_axis[idx].soft_limit_neg    = neg_limit_mm;
     g_axis[idx].soft_limit_pos    = pos_limit_mm;
@@ -550,7 +738,7 @@ int SMC_ConfigGantrySyncAlarm(char axis_letter, int enable, int32_t tolerance_pu
 //   void 签名保持不变 (拒绝时 printf + 审计事件, 不写 g_axis)。
 void SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit){
     if (overtravel_enabled()) {
-        printf("[overtravel] pulse scaling is fixed for this simulation session\n");
+        smc_reject_armed(axis_letter, "ConfigPulsePerUnit");
         return;
     }
     int idx = axis_lookup(axis_letter);
@@ -573,7 +761,7 @@ void SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit){
 // @Thread-Safety: Requires atomic operations or lock-free design.
 // 写入 g_axis[] 全局数组，仅允许在初始化阶段（加工停止时）调用。
 int SMC_ConfigAxisDynamics(char axis_letter, int type, double max_v, double max_a, double max_d, double equivalent_radius){
-    if (overtravel_enabled()) return -1;
+    if (overtravel_enabled()) return smc_reject_armed(axis_letter, "ConfigAxisDynamics");
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
         printf("[SMC_API ERROR] 轴 '%c' 未配置！\n", toupper((unsigned char)axis_letter));
@@ -756,6 +944,11 @@ void SMC_GoZero(char axis_letter, double speed) {
 int SMC_RunGCodeFile(const char *filepath) {
     if (overtravel_locked()) return -1;
     if (g_parser_ctrl.is_running) return -1;
+    /* 参考点 (2026-12-03): 直跑路径同程序启动, 要求全轴已建立参考 */
+    if (!axis_all_referenced()) {
+        smc_reject_unreferenced(-1, "program start rejected: axis not referenced");
+        return -5;
+    }
     // 2026-09-09 fail-fast: 文件不可达同步拒绝 (UNC/笔误路径), 不进 parser 异步失败
     {
         struct stat st;
@@ -915,6 +1108,11 @@ int SMC_RunLoadedProgram(void) {
         smc_reject_servo(-1, "program start rejected: servo not all ready");
         return -4;
     }
+    /* 参考点 (2026-12-03): 有轴未建立参考 → G53 不可信, 拒绝启动 (同 LinuxCNC 未回零禁 Auto) */
+    if (!axis_all_referenced()) {
+        smc_reject_unreferenced(-1, "program start rejected: axis not referenced");
+        return -5;
+    }
 
     // Stop 闸: 上次 Stop 的清队列尚未被 RT 执行完 (刹停中, 或驱动未就绪而悬挂) 时不得启动,
     // 否则新程序的段会被迟到的清队列丢弃, 或接在残余段之后。
@@ -1054,6 +1252,11 @@ int SMC_ResumeStart(void)
     if (!g_all_axis_op_ready) {
         smc_reject_servo(-1, "program start rejected: servo not all ready");
         return -4;
+    }
+    /* 参考点 (2026-12-03): 有轴未建立参考 → G53 不可信, 拒绝启动 (同 LinuxCNC 未回零禁 Auto) */
+    if (!axis_all_referenced()) {
+        smc_reject_unreferenced(-1, "program start rejected: axis not referenced");
+        return -5;
     }
     // 指纹复查: search 之后文件/WCS 又被改 → 冻结作废
     if (resume_fingerprint_check() != 0) {
@@ -1373,6 +1576,21 @@ int SMC_ServoTestHook(int op, char axis_letter, int slave_sub)
     return -1;
 }
 
+// sim-only (2026-12-03): 绕过 SMC_ConfigSoftLimit 的静止闸门直接写软限位 — 验证 RT 每周期
+// 后备检查。Non-RT 写 double、RT 读, 可能有一周期的撕裂读 — 仅限仿真测试。
+int SMC_SimForceSoftLimit(char axis_letter, int enable, double neg_limit_mm, double pos_limit_mm)
+{
+    if (!g_sim_mode) return -2;
+    int idx = axis_lookup(axis_letter);
+    if (idx < 0) return -1;
+    g_axis[idx].enable_soft_limit = enable;
+    g_axis[idx].soft_limit_neg    = neg_limit_mm;
+    g_axis[idx].soft_limit_pos    = pos_limit_mm;
+    printf("[SMC_API] SIM 强制软限位 %s: enable=%d [%.3f, %.3f]\n",
+           g_axis[idx].axis_name, enable, neg_limit_mm, pos_limit_mm);
+    return 0;
+}
+
 // B2 (2026-07-23): sim 模式注入双驱龙门静态差 (pre-align 验证用)
 int SMC_InjectGantryOffset(char axis_letter, int32_t offset_pulse)
 {
@@ -1534,7 +1752,12 @@ int SMC_QueryLimitDiag(SmcLimitDiagEntry_t *out_entries)
     for (int sid = 1; sid <= PS_ECAT_TOPO_MAX; sid++) {
         uint32_t w = 0;
         int v = 0;
-        if (sim_drive_get_limit_input(sid, &w, &v) == 0) {
+        /* 伺服站 0x60FD: sim 取注入样本; 实机取 TxPDO 映射字 (字节 10-13),
+         * 总线未进 OP 或已锁存故障则视为无效。 */
+        if (axis_pdo_read_limit_input(sid, &w, &v) == 0) {
+            if (!g_sim_mode &&
+                (!inOP || atomic_load_explicit(&g_servo_bus_fault, memory_order_acquire)))
+                v = 0;
             samples[sid - 1].word  = w;
             samples[sid - 1].valid = v;
             if (sid > n_slaves) n_slaves = sid;
@@ -1775,9 +1998,9 @@ int SMC_ConfigSafeLiftZ(char z_letter, double safe_z_mm,
         return -1;
     }
     // safe_z 超软限位正限: 拒绝 + 报警事件 (event 0x0044)
-    if (g_axis[idx].enable_soft_limit && safe_z_mm > g_axis[idx].soft_limit_pos) {
+    if (g_axis[idx].enable_soft_limit && safe_z_mm > axis_upper(&g_axis[idx])) {
         printf("[SMC_API] ConfigSafeLiftZ safe_z=%.2f 超过 Z 软限位正限 %.2f\n",
-               safe_z_mm, g_axis[idx].soft_limit_pos);
+               safe_z_mm, axis_upper(&g_axis[idx]));
         EventLogger_Push(SEVERITY_ALARM, SOURCE_MANUAL, 0x0044,
                          (int32_t)(safe_z_mm * 100),
                          "safe_lift config rejected (over soft limit)");
@@ -1808,6 +2031,14 @@ int SMC_ConfigSafeLiftZ(char z_letter, double safe_z_mm,
 int SMC_SafeLiftZ(void)
 {
     if (overtravel_locked()) return -1;
+    /* 参考点 (2026-12-03): SafeZ 是 G53 值, Z 未建立参考时抬升目标无意义 → 拒绝 */
+    if (g_safe_lift_cfg.z_axis_idx >= 0
+        && atomic_load_explicit(&g_axis[g_safe_lift_cfg.z_axis_idx].referenced,
+                                memory_order_acquire) == 0) {
+        smc_reject_unreferenced(g_safe_lift_cfg.z_axis_idx,
+                                "safe lift rejected: Z not referenced");
+        return -1;
+    }
     if (!g_safe_lift_cfg.enabled) {
         printf("[SMC_API] SafeLiftZ 未配置, 调 SMC_ConfigSafeLiftZ 先\n");
         return -1;
@@ -1902,7 +2133,7 @@ int SMC_ConfigHoming(char axis_letter, int method, double search_speed,
     cfg->direction          = direction;
     cfg->timeout_ms         = timeout_ms;
     cfg->home_switch_pdo_bit = -1;  // v2 用
-    // B2 (2026-07-23): pre-align 默认关闭, 单独 SMC_ConfigGantryAlign API 启用
+    // 初始化偏差检查，硬件档案随后设置上限。
     cfg->gantry_align_tol_pulse  = 0;
     cfg->gantry_align_timeout_ms = 3000;
 
@@ -1912,7 +2143,7 @@ int SMC_ConfigHoming(char axis_letter, int method, double search_speed,
     return 0;
 }
 
-// B2 (2026-07-23): 配置双驱龙门轴 pre-align 预对中参数
+// 双驱使能和回零前的偏差检查，保留旧接口。
 int SMC_ConfigGantryAlign(char axis_letter, int32_t tol_pulse, int timeout_ms)
 {
     int idx = axis_lookup(axis_letter);
@@ -1931,7 +2162,7 @@ int SMC_ConfigGantryAlign(char axis_letter, int32_t tol_pulse, int timeout_ms)
         return -1;
     }
     if (tol_pulse < 0) {
-        printf("[SMC_API] ConfigGantryAlign tol_pulse=%d 必须 >=0 (0=跳过)\n", tol_pulse);
+        printf("[SMC_API] ConfigGantryAlign tol_pulse=%d 必须 >=0\n", tol_pulse);
         return -1;
     }
     if (timeout_ms < 500 || timeout_ms > 30000) {
@@ -2076,6 +2307,36 @@ static int spawn_homing_worker(const int *order, int count)
     return 0;
 }
 
+// 参考点 (2026-12-03): 回零前置检查 — 待回零轴已建立参考, 且回零目标 (当前 WCS 逻辑零点的
+// G53 投影) 在该轴软限位内 (m35 运动块自身不查软限位)。三个 RPC 入口同步调用 (立即返回失败);
+// axis_homing_multi 入口另有同样的检查兜底 (G28 / auto_on_init 路径)。
+// 返回 0=通过; -1=未建立参考 (0x004C) 或目标越界 (0x0024)
+static int homing_precheck(int idx)
+{
+    if (idx < 0 || idx >= AXIS_NUM) return -1;
+    if (!axis_pair_aligned(idx)) {
+        EventLogger_Push(SEVERITY_ALARM,SOURCE_DRIVE,0x0057,idx,"gantry skew: homing rejected");
+        return -1;
+    }
+    if (g_axis[idx].slave_count > 0
+        && atomic_load_explicit(&g_axis[idx].referenced, memory_order_acquire) == 0) {
+        smc_reject_unreferenced(idx, "homing rejected: axis not referenced");
+        return -1;
+    }
+    if (axis_sl_active(&g_axis[idx])) {
+        double tgt = (g_coord_mgr.current_coord == COORD_G53) ? 0.0
+            : g_coord_mgr.work_offsets[g_coord_mgr.current_coord - 1][idx];
+        if (tgt > axis_upper(&g_axis[idx]) || tgt < axis_lower(&g_axis[idx])) {
+            printf("[SMC_API] Homing %s: 目标 %.3f 超软限位 [%.2f, %.2f], 拒绝\n",
+                   g_axis[idx].axis_name, tgt, axis_lower(&g_axis[idx]), axis_upper(&g_axis[idx]));
+            EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0024, idx,
+                             "homing target outside soft limit");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int SMC_HomeAxis(char axis_letter)
 {
     if (overtravel_locked()) return -1;
@@ -2094,6 +2355,8 @@ int SMC_HomeAxis(char axis_letter)
         smc_reject_servo(idx, "homing rejected: axis servo not ready");
         return -3;
     }
+    /* 参考点 (2026-12-03): 轴未建立参考 / 回零目标越界 → 同步拒绝 */
+    if (homing_precheck(idx)) return -1;
     if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
         printf("[SMC_API] HomeAxis 系统运行中, 先 Abort\n");
         return -1;
@@ -2133,6 +2396,13 @@ int SMC_HomeAll(void)
         smc_reject_servo(-1, "homing rejected: servo not all ready");
         return -3;
     }
+    /* 参考点 (2026-12-03): 任一已配置轴未建立参考 → 拒绝; 逐轴查回零目标 (同步拒绝) */
+    if (!axis_all_referenced()) {
+        smc_reject_unreferenced(-1, "homing rejected: axis not referenced");
+        return -1;
+    }
+    for (int k = 0; k < g_homing_cfg.order_count; k++)
+        if (homing_precheck(g_homing_cfg.order[k])) return -1;
     if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
         printf("[SMC_API] HomeAll 系统运行中, 先 Abort\n");
         return -1;
@@ -2200,6 +2470,7 @@ int SMC_HomeOrder(const char *axis_letters)
             smc_reject_servo(order[k], "homing rejected: axis servo not ready");
             return -3;
         }
+        if (homing_precheck(order[k])) return -1;
     }
 
     if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
@@ -2255,6 +2526,16 @@ int SMC_SetOriginHere(char axis_letter)
         return -1;
     }
 
+    /* 参考点 (2026-12-03): 涉及的轴未建立参考 → 拒绝 (否则把错参考下的工件零点记下来) */
+    for (int i = 0; i < AXIS_NUM; i++) {
+        if (idx >= 0 && i != idx) continue;
+        if (g_axis[i].slave_count > 0
+            && atomic_load_explicit(&g_axis[i].referenced, memory_order_acquire) == 0) {
+            smc_reject_unreferenced(i, "set origin rejected: axis not referenced");
+            return -1;
+        }
+    }
+
     int coord_idx = g_coord_mgr.current_coord - 1;
     for (int i = 0; i < AXIS_NUM; i++) {
         if (idx >= 0 && i != idx) continue;
@@ -2305,6 +2586,140 @@ int SMC_GetHomingState(int *out_state, int *out_axis_idx, double *out_progress_p
     return 0;
 }
 
+// 参考点 (2026-12-03): SetReference 被拒 (事件 MANUAL 0x004E)
+static void smc_reject_setref(int axis_idx, const char *what)
+{
+    printf("[SMC_API] SetReference rejected: %s (axis=%d)\n", what, axis_idx);
+    EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004E, axis_idx, what);
+}
+
+// 参考点 (2026-12-03): "告诉系统这个轴在哪" — 标定与参考丢失后的重新采纳共用。
+//   重标由 RT 在轴循环内完成 (同一个 Δ 加到每个从站的 homing_shift, 指令脉冲不变,
+//   home_offset 不动); 生效零位 (home_offset+homing_shift) 写入档案, 下次上电 RT 首周期
+//   直接取它作 home_offset (homing_shift=0), 坐标系相同。
+// @Context: Non-RealTime Background Thread (RPC / OPC UA 线程)
+// @Thread-Safety: 请求经原子 ref_set_req 交给 RT; 完成后 ref_set_result 已就绪 (release/acquire)。
+static int set_reference_locked(char axis_letter, double g53_pos)
+{
+    int idx = axis_lookup(axis_letter);
+    if (idx < 0 || g_axis[idx].slave_count <= 0) {
+        printf("[SMC_API] SetReference 轴 '%c' 未配置\n", toupper((unsigned char)axis_letter));
+        return -1;
+    }
+    AxisCtrl_t *ax = &g_axis[idx];
+    if (ax->ref_type != 1) {
+        smc_reject_setref(idx, "axis is power-up anchored (type 0); use SetOrigin for WCS zero");
+        return -6;   /* 不用 -2: OPC UA config 面里 -2 保留给"写保护" */
+    }
+    if (atomic_load_explicit(&ax->home_offset_anchored, memory_order_acquire) == 0) {
+        smc_reject_setref(idx, "not anchored yet");
+        return -1;
+    }
+    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
+        smc_reject_setref(idx, "system running");
+        return -1;
+    }
+    if (atomic_load_explicit(&g_homing_worker_busy, memory_order_acquire) || !homing_mutex_ok()) {
+        smc_reject_setref(idx, "conflict with homing/SafeLift/JOG/MPG");
+        return -1;
+    }
+    if (ax->hold_fixed || overtravel_locked() || overtravel_braking()
+        || atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) != 0) {
+        smc_reject_setref(idx, "alarm / overtravel / fault hold active");
+        return -1;
+    }
+    if (!isfinite(g53_pos) || !(ax->pulse_per_unit > 1e-6)) {
+        smc_reject_setref(idx, "position not finite");
+        return -4;
+    }
+    if (ax->enable_soft_limit
+        && (g53_pos > axis_upper(ax) || g53_pos < axis_lower(ax))) {
+        smc_reject_setref(idx, "position outside soft limits");
+        return -4;
+    }
+
+    if (!(fabs(g53_pos * ax->pulse_per_unit) <= INT32_MAX)) return -4;
+    /* 提交: 先写位置, 再 release 写请求; 等 RT 执行 (上限 500ms) */
+    if (atomic_load_explicit(&ax->ref_set_req, memory_order_acquire) == 4) return -3;
+    ax->ref_set_pos = g53_pos;
+    atomic_store_explicit(&ax->ref_set_req, 1, memory_order_release);
+    for (int w = 0; w < 500; w++) {
+        int state = atomic_load_explicit(&ax->ref_set_req, memory_order_acquire);
+        if (state != 1 && state != 4) break;
+        osal_usleep(1000);
+    }
+    /* RT 未执行则撤回请求 (CAS: RT 恰好完成时 expected 被改写为其结果码) */
+    int done = 1;
+    atomic_compare_exchange_strong_explicit(&ax->ref_set_req, &done, 0,
+                                            memory_order_acq_rel, memory_order_acquire);
+    if (done != 2) {
+        smc_reject_setref(idx, (done == 3) ? "axis busy (RT)"
+                                           : "RT did not execute (not running?)");
+        return -3;
+    }
+
+    /* 收尾: 规划光标跟随重标后的指令位; 零位落盘; 续切冻结的 G53 目标作废 */
+    int n = ax->slave_count;
+    int off0 = ax->ref_set_result[0];
+    int off1 = (n >= 2) ? ax->ref_set_result[1] : PS_TODO_I;
+    api_sync_planner_cursor();
+    ax->ref_calibrated = 1;
+    atomic_store_explicit(&g_program_resume_ready, 0, memory_order_release);
+    if (param_store_notify_reference(toupper((unsigned char)axis_letter), off0, off1) != 0) {
+        ax->ref_calibrated = 0;
+        EventLogger_Push(SEVERITY_ALARM, SOURCE_CONFIG, PS_EV_SAVE, -1,
+                         "reference profile save FAILED");
+        return -7;
+    }
+    char msg[SMC_EVENT_MSG_LEN];
+    snprintf(msg, sizeof(msg), "reference set: %.8s at %.3f", ax->axis_name, g53_pos);
+    printf("[SMC_API] reference set: %s at %.3f (offset %d%s%d)\n", ax->axis_name, g53_pos,
+           off0, (n >= 2) ? "/" : "", off1);
+    EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, 0x004D, idx, msg);
+    printf("[SMC_API] %s\n", msg);
+
+    if (!ax->enable_soft_limit) {
+        /* 无软限位就无法校验 → 不建立参考; 启用软限位后需再次下发 */
+        EventLogger_Push(SEVERITY_WARN, SOURCE_DRIVE, 0x0055, idx,
+                         "reference stored but axis has no soft limits: not referenced");
+        return -5;
+    }
+    if(!SMC_IsServoAxisReady(idx) || atomic_load(&ax->position_blocked)) return -3;
+    atomic_store_explicit(&ax->referenced, 1, memory_order_release);
+    return 0;
+}
+
+// @Thread-Safety: serialize RPC and OPC UA calibration through persistence.
+int SMC_SetReference(char axis_letter, double g53_pos)
+{
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) return -3;
+    int rc = set_reference_locked(axis_letter, g53_pos);
+    atomic_flag_clear_explicit(&busy, memory_order_release);
+    return rc;
+}
+
+int SMC_GetReference(SmcRefState_t out[AXIS_NUM])
+{
+    if (!out) return -1;
+    for (int i = 0; i < AXIS_NUM; i++) {
+        SmcRefState_t *e = &out[i];
+        AxisCtrl_t *ax = &g_axis[i];
+        e->type        = (uint8_t)ax->ref_type;
+        e->referenced  = (uint8_t)(ax->slave_count > 0
+                                   && atomic_load_explicit(&ax->referenced,
+                                                           memory_order_acquire) != 0);
+        e->calibrated  = (uint8_t)ax->ref_calibrated;
+        e->_pad        = 0;
+        for (int s = 0; s < 2; s++)
+            e->offset[s] = (s < ax->slave_count)
+                         ? (int32_t)((int64_t)ax->home_offset[s] + ax->homing_shift[s]) : 0;
+        e->powerup_pos = ax->ref_powerup_pos;
+        e->pos         = ax->current_cmd_pos;
+    }
+    return 0;
+}
+
 // ================== P0-1 JOG: 手动定位 (method 35 前置) ==================
 // @Context: Non-RealTime (HMI/CAM 通过 RPC 调用)
 int SMC_JogStart(char axis_letter, int direction, double speed_mm_s)
@@ -2325,12 +2740,21 @@ int SMC_JogStart(char axis_letter, int direction, double speed_mm_s)
         smc_reject_servo(idx, "JOG rejected: axis servo not ready");
         return -3;
     }
+    if(!isfinite(speed_mm_s)) return -1;
+    if(axis_needs_reference(&g_axis[idx]) &&
+       (g_axis[idx].slave_count!=1 || speed_mm_s>axis_recovery_speed(&g_axis[idx])
+        || overtravel_locked())){
+        smc_reject_unreferenced(idx,"only slow single-axis recovery jog permitted");
+        return -1;
+    }
     if (overtravel_locked()) return overtravel_retreat(idx, direction, speed_mm_s);
     // 三功能互斥。homing DONE(3) 除外 — 已完成静止态, 不占用资源
     // (PENDING/RUNNING/FAULT 仍封锁; FAULT 需 System.Reset 确认, 保持工业语义)。
     // 背景: 回零完成后 state 停在 3 不自动回 IDLE (仅 CancelHoming/报警复位清),
     // 若 DONE 参与互斥, 每次回零后 JOG 被永久锁死 (movecontrol 实测 2026-08-26)。
-    if ((g_interpolator.homing_state != 0 && g_interpolator.homing_state != 3)
+    // HomeAll owns motion from acceptance through the gaps between axes.
+    if (atomic_load_explicit(&g_homing_worker_busy, memory_order_acquire)
+        || (g_interpolator.homing_state != 0 && g_interpolator.homing_state != 3)
         || g_interpolator.safe_lift_state != 0
         || g_parser_ctrl.is_running) {
         printf("[SMC_API] JogStart 与 Homing/SafeLift/parser 冲突 (homing_state=%d)\n",
@@ -2350,6 +2774,7 @@ int SMC_JogStart(char axis_letter, int direction, double speed_mm_s)
         return -1;
     }
 
+    g_axis[idx].recovery_origin=g_axis[idx].current_cmd_pos;
     g_interpolator.jog_axis_idx   = idx;
     g_interpolator.jog_direction  = direction;
     g_interpolator.jog_speed_mm_s = speed_mm_s;

@@ -18,7 +18,7 @@
  10. servo_fault_reject  轴故障后注入被拒 (-3, 事件 0x004B, 零运动)
  11. mutex_rejects       MPG 运动中 JOG/HOME/RUN 全部拒绝; JOG 中注入被拒 (0x004B)
  12. plan_cursor_handoff MPG +1.0 后 MOVE_RELATIVE +1.0 -> 终点精确 +2.0 (cursor 回归)
- 13. push_v6             9528 推送 version==6, payload==492B, 尾部 MPG 字段可解析
+ 13. push_v6             9528 推送 version==7, payload==502B (v7 = v6 + 参考点 10B), 尾部 MPG/参考点字段可解析
  14. opcua               opcua_probe: CNC.Mpg 6 读 + Inject/Config 方法全 PASS
 
 贯穿判据: 全场景事件窗口内禁止出现 0x0062 越程 trip (0.98x max_speed 包络守护)。
@@ -72,14 +72,16 @@ CMD_MPG_INJECT          = 0x008F
 CMD_MPG_CONFIG          = 0x0090
 CMD_MPG_STATUS          = 0x0091
 
-# ---------------- snapshot v6 布局 (pack(1), AXIS_NUM=5, 编译探针核验) ----------------
+# ---------------- snapshot v7 布局 (pack(1), AXIS_NUM=5) ----------------
+# v7 (2026-12-03) = v6 + 参考点尾部 10B (axis_referenced[5] + axis_ref_type[5]); v6 及之前偏移不变
 SNAP_MAGIC      = 0x534E4150   # "SNAP"
 ACK_MAGIC       = 0x534E414B   # "SNAK"
-SNAP_VERSION    = 6
-SNAP_V6_SIZE    = 492          # sizeof(SMC_Snapshot_t)
+SNAP_VERSION    = 7
+SNAP_SIZE       = 502          # sizeof(SMC_Snapshot_t)
 OFF_MACHINE_POS = 92
 OFF_MODE_FLAGS  = 432
 OFF_MPG_TAIL    = 472
+OFF_REF_TAIL    = 492
 SMC_MODE_MPG_ACTIVE = 0x0020
 CMD_SUBSCRIBE   = 0x002A
 
@@ -273,6 +275,16 @@ class SnapSub:
             return None
         return struct.unpack_from("<i", self.last["payload"], OFF_MODE_FLAGS)[0]
 
+    def ref_tail(self):
+        """v7 (2026-12-03): 逐轴 referenced / ref_type, 各 5 字节"""
+        if not self.last:
+            return None
+        p = self.last["payload"]
+        if len(p) < OFF_REF_TAIL + 10:
+            return None
+        return {"referenced": p[OFF_REF_TAIL:OFF_REF_TAIL + 5],
+                "ref_type": p[OFF_REF_TAIL + 5:OFF_REF_TAIL + 10]}
+
     def close(self):
         try:
             self.sock.close()
@@ -463,10 +475,12 @@ def ramp_stop_at(sub, hold_s, stop_fn, expect_gate):
     if e != 0 or ret != 0:
         return False, None, None, False, []
     peak = 0.0
-    t_hold = time.time() + hold_s
-    while time.time() < t_hold:   # hold 窗口内持续采样 (加速段速度在此, read_fresh ~25Hz)
+    # Already synchronized before injection. Draining until a quiet gap here
+    # can postpone stop_fn until after the entire 10 mm move.
+    t_hold = time.monotonic() + hold_s
+    while time.monotonic() < t_hold:
         try:
-            sub.read_fresh(timeout=1.0)
+            sub.read_frame(timeout=0.15)
         except Exception:
             break
         t = sub.mpg_tail()
@@ -1010,8 +1024,8 @@ def sc13_push_v6():
         fails.append(f"帧 magic=0x{f1['magic']:08X} 期望 0x{SNAP_MAGIC:08X}")
     if f1["ver"] != SNAP_VERSION:
         fails.append(f"帧 version={f1['ver']} 期望 {SNAP_VERSION}")
-    if f1["plen"] != SNAP_V6_SIZE:
-        fails.append(f"payload_len={f1['plen']} 期望 {SNAP_V6_SIZE} (sizeof v6)")
+    if f1["plen"] != SNAP_SIZE:
+        fails.append(f"payload_len={f1['plen']} 期望 {SNAP_SIZE} (sizeof v7)")
     # 注入一次小位移让虚拟设备上线 (device_state 由 SMC_MpgInject 置 1), 收敛后验尾字段
     mpg_inject("X", 10, 0.01, 1)   # 0.1mm
     deadline = time.time() + 4.0
@@ -1035,11 +1049,21 @@ def sc13_push_v6():
     d["mode_flags"] = f"0x{mf:08X}" if mf is not None else None
     if mf is not None and (mf & SMC_MODE_MPG_ACTIVE):
         fails.append(f"空闲态 mode_flags 含 MPG_ACTIVE 位: 0x{mf:08X}")
+    # v7 (2026-12-03): 参考点尾部 — 无档案 sim 全轴为上电锚定型 (type 0), 上电即已建立参考
+    rt = sub.ref_tail()
+    d["ref_tail"] = (rt["referenced"].hex(), rt["ref_type"].hex()) if rt else None
+    if rt is None:
+        fails.append("v7 参考点尾部字段解析失败")
+    else:
+        if rt["referenced"] != b"\x01" * 5:
+            fails.append(f"axis_referenced={rt['referenced'].hex()} 期望全 1 (上电锚定型)")
+        if rt["ref_type"] != b"\x00" * 5:
+            fails.append(f"axis_ref_type={rt['ref_type'].hex()} 期望全 0 (无档案)")
     # 连续收 5 帧验证推送稳定
     n_ok = 0
     for _ in range(5):
         f = sub.read_fresh()
-        if f["magic"] == SNAP_MAGIC and f["plen"] == SNAP_V6_SIZE:
+        if f["magic"] == SNAP_MAGIC and f["plen"] == SNAP_SIZE:
             n_ok += 1
     d["stable_frames"] = n_ok
     if n_ok != 5:

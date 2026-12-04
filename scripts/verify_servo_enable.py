@@ -458,13 +458,13 @@ def t4_t8_bus():
     # ---- T8 ----
     try:
         ack, hdr, payload, crc_ok = read_snapshot()
-        # 2026-12-02 snapshot v6 (MPG 尾部 +20B: 472→492), v5 字段偏移全部不变
-        ver_ok = (ack[0] == 0x534E414B and ack[1] == 6 and hdr[1] == 6 and hdr[2] == 492)
+        # 2026-12-03 snapshot v7 (参考点尾部 +10B: 492→502); v6 (472→492) 与 v5 字段偏移全部不变
+        ver_ok = (ack[0] == 0x534E414B and ack[1] == 7 and hdr[1] == 7 and hdr[2] == 502)
         states = struct.unpack_from("<5s", payload, 440)[0]
         bus = payload[445]
         sws = struct.unpack_from("<5H", payload, 448)
         rdy, lt, cfg = struct.unpack_from("<III", payload, 460)
-        report("T8 9528 ack + frame version == 6 (v5 字段偏移不变), payload 492B, crc ok", ver_ok and crc_ok,
+        report("T8 9528 ack + frame version == 7 (v5 字段偏移不变), payload 502B, crc ok", ver_ok and crc_ok,
                "ack=0x%08X v%d frame v%d len %d crc=%s" % (ack[0], ack[1], hdr[1], hdr[2], crc_ok))
         report("T8 v5 fields match RPC (rdy/lt/cfg = 0x1F/0/0x1F, all OP_ENABLED)",
                rdy == ALL5 and lt == 0 and cfg == ALL5 and states == b"\x02" * 5 and bus == 0,

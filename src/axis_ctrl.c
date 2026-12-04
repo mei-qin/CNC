@@ -139,15 +139,15 @@ int api_program_identity_restore(void)
 //        拒绝分支发出 — 后续 push 被 alarm 前置检查短路, 天然单次不刷环。
 static int check_soft_limits(double target_pos[AXIS_NUM]){
     for(int i=0;i<AXIS_NUM;i++){
-        if(g_axis[i].enable_soft_limit){
-            if(target_pos[i]>g_axis[i].soft_limit_pos||target_pos[i]<g_axis[i].soft_limit_neg){
+        if(axis_sl_active(&g_axis[i])){
+            if(target_pos[i]>axis_upper(&g_axis[i])||target_pos[i]<axis_lower(&g_axis[i])){
                 char ev_buf[64];
                 printf("[软限位] %s 目标位置%.2f 超出范围 [%.2f, %.2f]\n",
                        g_axis[i].axis_name, target_pos[i],
-                       g_axis[i].soft_limit_neg, g_axis[i].soft_limit_pos);
+                       axis_lower(&g_axis[i]), axis_upper(&g_axis[i]));
                 snprintf(ev_buf, sizeof(ev_buf), "%s target %.2f SL [%.1f,%.1f]",
                          g_axis[i].axis_name, target_pos[i],
-                         g_axis[i].soft_limit_neg, g_axis[i].soft_limit_pos);
+                         axis_lower(&g_axis[i]), axis_upper(&g_axis[i]));
                 EventLogger_Push(SEVERITY_ALARM, SOURCE_PARSER, 0x0024, i, ev_buf);
                 atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
                 return 0;
@@ -241,9 +241,9 @@ void api_set_zero(int axis_idx){
             g_coord_mgr.work_offsets[coord_idx][i]=g_coord_mgr.current_g53_pos[i];
 
             g_coord_mgr.current_logical_pos[i]=0.0; // 设置当前逻辑坐标为0
-            plan_cursor[i]=0.0; // 同步规划器光标
         }
     }
+    api_sync_planner_cursor(); /* plan_cursor 是机械空间, 不随 WCS 改动 (2026-12-03: 原写 0 在非零启动位置下错) */
     printf("[API] 已设置 %s 坐标系零点，当前G53位置 (%.3f, %.3f, %.3f)\n", 
             (g_coord_mgr.current_coord==COORD_G54)?"G54":"G55",
             g_coord_mgr.current_g53_pos[0], g_coord_mgr.current_g53_pos[1], g_coord_mgr.current_g53_pos[2]);
@@ -957,6 +957,14 @@ static int api_push_trajectory_impl_inner(double target_pos[AXIS_NUM],
     }
 
     // ---- 第一步：计算原始偏差（mm 或 deg）----
+    /* 参考点 (2026-12-03): 有轴未建立参考 → G53 不可信, 拒绝入队。排在预览 / SEARCH 分支
+     * 之后: 那两个只推进虚拟光标、不动机床, 未建立参考时仍允许加载预览与续切搜索。 */
+    if (!axis_all_referenced()) {
+        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004C, -1,
+                         "motion rejected: axis not referenced");
+        return -1;
+    }
+
     double delta_raw[AXIS_NUM];
     for(int i=0;i<AXIS_NUM;i++){
         delta_raw[i]=target_pos[i]-plan_cursor[i];
@@ -1459,6 +1467,21 @@ int is_trajectory_finished(){
     return 0;
 }
 
+// 参考点 (2026-12-03): 所有已配置从站的轴 G53 均已建立参考。
+// 上电锚定型轴由 RT 首周期置 1; 绝对式轴由上电校验 / SetReference 置 1。
+// @Context: Non-RealTime Background Thread (程序启动 / push / 回零入口门控)
+// @Thread-Safety: 逐轴 acquire 读 — referenced 置 1 之前的偏移写入 (RT 首周期或
+//   SetReference 的 RT 段) 对之后的读者可见。
+int axis_all_referenced(void){
+    for(int i=0;i<AXIS_NUM;i++){
+        if(g_axis[i].slave_count>0
+           && atomic_load_explicit(&g_axis[i].referenced, memory_order_acquire)==0){
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // @Context: Non-RealTime Background Thread (parser 文件解析结束调用)
 // @Thread-Safety: Spin-Wait 获取 queue_spinlock 后直接调用内部核心逻辑。
 //   区别于 planner_recalculate 的非阻塞 try-lock: 这里是 parser 生命周期
@@ -1714,10 +1737,11 @@ void axis_pdo_write(int slave_id, uint16 cw, int32 pos)
     out[PDO_CW_BYTE1] = (cw >> 8) & 0xFF;
 
     // 写入目标位置（4字节，小端，台达B3-E标准）
-    out[PDO_POS_BYTE0] = pos & 0xFF;
-    out[PDO_POS_BYTE1] = (pos >> 8) & 0xFF;
-    out[PDO_POS_BYTE2] = (pos >> 16) & 0xFF;
-    out[PDO_POS_BYTE3] = (pos >> 24) & 0xFF;
+    uint32_t bits=(uint32_t)pos;
+    out[PDO_POS_BYTE0] = bits & 0xFF;
+    out[PDO_POS_BYTE1] = (bits >> 8) & 0xFF;
+    out[PDO_POS_BYTE2] = (bits >> 16) & 0xFF;
+    out[PDO_POS_BYTE3] = (bits >> 24) & 0xFF;
 }
 
 /************************ 单轴PDO读（状态字） ************************/
@@ -2099,7 +2123,7 @@ int32 axis_pdo_read_pos(int slave_id)
         in[2] | 
         (in[3] << 8) | 
         (in[4] << 16) | 
-        (in[5] << 24)
+        ((uint32_t)in[5] << 24)
     );
     
     return actual_pos;
@@ -2126,10 +2150,52 @@ int32_t axis_pdo_read_follow_err(int slave_id)
         in[PDO_FOLLOW_BYTE0] |
         (in[PDO_FOLLOW_BYTE1] << 8) |
         (in[PDO_FOLLOW_BYTE2] << 16) |
-        (in[PDO_FOLLOW_BYTE3] << 24)
+        ((uint32_t)in[PDO_FOLLOW_BYTE3] << 24)
     );
 
     return follow_err;
+}
+
+/* @Context: 1 ms RT. Saturate only the diagnostic magnitude. INT32_MIN
+ * must exceed the trip limit just like any other large negative error. */
+int32_t axis_peak_follow_error(int idx)
+{
+    int64_t peak=0;
+    for(int s=0;s<g_axis[idx].slave_count;s++){
+        int64_t err=axis_pdo_read_follow_err(g_axis[idx].slave_ids[s]);
+        if(err<0) err=-err;
+        if(err>peak) peak=err;
+    }
+    return peak>INT32_MAX?INT32_MAX:(int32_t)peak;
+}
+
+/************************ 从PDO读取数字输入字 (0x60FD) ************************/
+// @Context: 1ms Hard-RT Thread (限位消费) 或 Non-RealTime (RPC 0x008C 诊断查询)
+// @Danger: 仅内存读。实机样本"是否新鲜"不在此判定 — RT 调用方按本周期的总线状态,
+//          Non-RT 诊断调用方按 inOP/总线故障。IOmap 连续布局, Ibytes 越界即拒绝。
+// 返回 0=成功 (word/valid 成对), -1=站号非法或 0x60FD 未映射
+int axis_pdo_read_limit_input(int slave_id, uint32_t *word, int *valid)
+{
+    uint32_t w = 0;
+    int v = 0;
+
+    // ---- 仿真模式: 取 sim_drive 的按站注入样本 ----
+    if (g_sim_mode) {
+        if (sim_drive_get_limit_input(slave_id, &w, &v) != 0) return -1;
+    } else {
+        if (slave_id <= 0 || slave_id > ctx.slavecount) return -1;
+        if (!atomic_load_explicit(&g_servo_pdo_has_limit_word, memory_order_acquire)) return -1;
+        uint8 *in = ctx.slavelist[slave_id].inputs;
+        if (!in || ctx.slavelist[slave_id].Ibytes < PDO_SERVO_INPUT_BYTES_LIMIT) return -1;
+        w = (uint32_t)in[PDO_LIMIT_WORD_BYTE0]
+          | ((uint32_t)in[PDO_LIMIT_WORD_BYTE1] << 8)
+          | ((uint32_t)in[PDO_LIMIT_WORD_BYTE2] << 16)
+          | ((uint32_t)in[PDO_LIMIT_WORD_BYTE3] << 24);
+        v = 1;
+    }
+    if (word) *word = w;
+    if (valid) *valid = v;
+    return 0;
 }
 
 /************************ 执行原点复归 (Homing) ************************/
@@ -2174,139 +2240,8 @@ void axis_homing(int axis_idx)
     printf("[Homing] %s 开始回零 (method=%d, timeout=%d ms)\n",
            g_axis[axis_idx].axis_name, method, timeout_ms);
 
-    // ①.5 B2 (2026-07-23): 双驱龙门 pre-align (axis_homing 入口, state 已 == RUNNING)
-    //   仅 slave_count==2 且 gantry_align_tol_pulse>0 时执行
-    //   触发条件: |p_master - p_slave| > tol_pulse
-    //
-    //   算法 (主从对称对中到中点, 物理正确, 实机避免单边撞限位):
-    //     p_center = (p_m + p_s) / 2
-    //     设临时 homing_shift 让 master_target_pulse == slave_target_pulse == p_center
-    //       master_target = logical + home_offset[0] + homing_shift[0] = p_center
-    //       slave_target  = logical + home_offset[1] + homing_shift[1] = p_center
-    //     其中 logical = current_cmd_pos * pulse_per_unit (Non-RT 当前位置)
-    //     RT 周期写 PDO (理想路径), sim_drive/真伺服让 master/slave motor pos
-    //     各自从 p_m/p_s 收敛到 p_center (各走 |delta|/2 距离, 对称)
-    //     收敛后 method 35 锚定时 p_m_new ≈ p_s_new, homing_shift 锚定正确
-    //
-    //   注: 旧版 (homing_shift[1]=delta) 假设 home_offset 锚定时主从 pos 已有差,
-    //       但 sim_drive_inject_gantry_offset 只改 pos 不改 home_offset, 假设不成立.
-    //       对称对中算法不依赖该假设, sim 和实机都正确.
-    //
-    //   ⚠️ 架构限制 (v1.5 已解决 — 见下):
-    //     旧版 ecat_core RUNNING 时 RT 跳过该轴 PDO 写 (CiA402 HM 接管设计),
-    //     实机 homing_shift[0/1] 不经 PDO 下发 → master/slave 不收敛, 实机
-    //     pre-align 不工作 (仅 sim 有 sim_drive_step_toward workaround)。
-    //   v1.5 (2026-08-28): m35 改为 RT 运动块回零, 驱动器全程 CSP, RT 在
-    //     RUNNING 期间【继续写该轴 PDO】(ecat_core PDO 豁免条件加 method!=35) —
-    //     临时 homing_shift 实时下发, 实机 pre-align 随之生效 (原架构债消除)。
-    //
-    //   sim_mode 也走此路径 (验证 mock 不需要真实 SDO, 但需 sim_drive_step_toward 推进 pos)
-    int slave_count_pre = g_axis[axis_idx].slave_count;
-    if (slave_count_pre == 2 && cfg->gantry_align_tol_pulse > 0) {
-        int sid_m = g_axis[axis_idx].slave_ids[0];
-        int sid_s = g_axis[axis_idx].slave_ids[1];
-        int32_t p_m = axis_pdo_read_pos(sid_m);
-        int32_t p_s = axis_pdo_read_pos(sid_s);
-        int32_t delta = p_m - p_s;
-        int32_t abs_delta = (delta >= 0) ? delta : -delta;
-
-        if (abs_delta > cfg->gantry_align_tol_pulse) {
-            EventLogger_Push(SEVERITY_INFO, source, 0x000C, delta,
-                             "gantry pre-align triggered");
-            printf("[Homing] %s pre-align: delta=%d pulse > tol=%d, 对中...\n",
-                   g_axis[axis_idx].axis_name, delta,
-                   cfg->gantry_align_tol_pulse);
-
-            // 算中点 pulse (int32 算术: p_m+p_s 各 ~1e7 量级, 安全)
-            int32_t p_center = (p_m + p_s) / 2;
-
-            // 算 logical_pulse (Non-RT current_cmd_pos → pulse)
-            // 防御: pulse_per_unit <= 0 视为异常配置, 跳过 pre-align
-            double ppu = g_axis[axis_idx].pulse_per_unit;
-            if (!(ppu > 0.0)) {
-                printf("[Homing] %s pre-align 跳过: pulse_per_unit=%.3f 非法\n",
-                       g_axis[axis_idx].axis_name, ppu);
-            } else {
-                int32_t logical_pulse = (int32_t)(g_axis[axis_idx].current_cmd_pos * ppu);
-
-                // 读 home_offset (首周期锚定后严格只读, Non-RT 安全)
-                int32_t ho_m = g_axis[axis_idx].home_offset[0];
-                int32_t ho_s = g_axis[axis_idx].home_offset[1];
-
-                // 设临时 homing_shift (method 35 锚定会自动覆盖)
-                int32_t shift_m = p_center - logical_pulse - ho_m;
-                int32_t shift_s = p_center - logical_pulse - ho_s;
-                g_axis[axis_idx].homing_shift[0] = shift_m;
-                g_axis[axis_idx].homing_shift[1] = shift_s;
-                __sync_synchronize();
-
-                printf("[Homing] %s pre-align: p_m=%d p_s=%d p_center=%d "
-                       "logical=%d ho_m=%d ho_s=%d shift_m=%d shift_s=%d\n",
-                       g_axis[axis_idx].axis_name,
-                       p_m, p_s, p_center, logical_pulse, ho_m, ho_s,
-                       shift_m, shift_s);
-
-                // 轮询等 RT 收敛 (与现有 homing bit12 轮询同模式)
-                int align_timeout = cfg->gantry_align_timeout_ms / 100;
-                int aligned = 0;
-                while (align_timeout-- > 0) {
-                    osal_usleep(100000);  // 100ms
-                    // sim 模式: homing RUNNING 期间 RT 冻结该轴 PDO 写, 实际电机位置
-                    // 不更新, 真实收敛轮询读不到. 这里手动按一阶模型把实际位置推向
-                    // p_center, 模拟实机伺服在 homing 期间跟随命令的收敛 (固定健康速率
-                    // 0.1/100ms, 与 ConfigSimDynamics 的 gap 衰减解耦). 这样 sim 下
-                    // pre-align 成功路径可收敛到中点 (T3/T5), 而收敛慢于 timeout 时
-                    // 仍走超时 FAULT 路径 (T4).
-                    if (g_sim_mode) {
-                        sim_drive_step_toward(axis_idx, 0, p_center, 0.1);
-                        sim_drive_step_toward(axis_idx, 1, p_center, 0.1);
-                    }
-                    int32_t p_m_new = axis_pdo_read_pos(sid_m);
-                    int32_t p_s_new = axis_pdo_read_pos(sid_s);
-                    int32_t delta_new = p_m_new - p_s_new;
-                    int32_t abs_delta_new = (delta_new >= 0) ? delta_new : -delta_new;
-                    if (abs_delta_new <= cfg->gantry_align_tol_pulse) {
-                        aligned = 1;
-                        break;
-                    }
-                    // cancel 检测 (复用现有 homing_cancel_req)
-                    if (atomic_load_explicit(&g_interpolator.homing_cancel_req,
-                                              memory_order_acquire) != 0) {
-                        printf("[Homing] %s pre-align 用户取消\n",
-                               g_axis[axis_idx].axis_name);
-                        g_axis[axis_idx].homing_shift[0] = 0;  // 回滚临时补偿
-                        g_axis[axis_idx].homing_shift[1] = 0;
-                        g_interpolator.homing_state = 4;
-                        EventLogger_Push(SEVERITY_ALARM, source, 0x0008, axis_idx,
-                                         "homing cancelled during pre-align");
-                        return;
-                    }
-                }
-                if (!aligned) {
-                    printf("[Homing] %s pre-align 超时 (%d ms)\n",
-                           g_axis[axis_idx].axis_name, cfg->gantry_align_timeout_ms);
-                    EventLogger_Push(SEVERITY_ALARM, source, 0x000D, axis_idx,
-                                     "gantry pre-align timeout");
-                    // 与同函数其他 FAULT 路径 (用户取消 line1497 / 非sim fault line1604)
-                    // 保持一致: FAULT(state=4) 必发 0x0008 homing FAULT.
-                    EventLogger_Push(SEVERITY_ALARM, source, 0x0008, axis_idx,
-                                     "homing fault (pre-align timeout)");
-                    g_axis[axis_idx].homing_shift[0] = 0;  // 回滚临时补偿
-                    g_axis[axis_idx].homing_shift[1] = 0;
-                    g_interpolator.homing_state = 4;
-                    atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
-                    return;
-                }
-                printf("[Homing] %s pre-align 完成, 继续回零\n",
-                       g_axis[axis_idx].axis_name);
-            }
-        }
-    }
-
-    // ② sim_mode: 跳过 ⑤⑥⑧ 的 SDO/CiA402/bit12 硬件段, 但保留 ⑨⑩⑪ 软件锚定。
-    //    (2026-08-26 前此处直接 return → sim 回零"直接 DONE"但 homing_shift 不重锚、
-    //    current_pos/plan_cursor 不清零, movecontrol 坐标不更新; method 35 锚定是
-    //    纯数学 — 读反馈脉冲→设 shift→清零, 无硬件依赖, sim 下必须执行)
+    /* Ordinary homing never squares a gantry by altering a motor offset.
+     * axis_homing_multi checks both sides before scheduling any axis. */
     const int hw_homing = !g_sim_mode;
 
     // ③ 单轴快照 (FAULT 时回滚). v2 (2026-07-20): home_offset 常量化后, 只需 snapshot
@@ -2429,8 +2364,8 @@ void axis_homing(int axis_idx)
 
     // ⑦ FAULT 路径: 单轴回滚 + state=4. v2: 回滚 homing_shift (home_offset 不变).
     if (fault) {
-        if (overtravel_enabled()) {
-            /* Armed sessions support method 35 only. RT owns the mechanical
+        if (method==35 || overtravel_enabled()) {
+            /* RT owns the mechanical
              * coordinates; a stale pre-home snapshot must never reach CSP. */
             g_interpolator.homing_state = 4;
             atomic_store(&g_sys_alarm_state, 1);
@@ -2504,14 +2439,27 @@ void axis_homing(int axis_idx)
            g_axis[axis_idx].axis_name, method);
 }
 
-// P0-1: 多轴串行回零 + all-or-nothing 回滚 (补强点 #2)
+/* @Context: Non-RT admission and RT final check. No offset adjustment.
+ * Both feedback values are in the permanently calibrated coordinate system. */
+int axis_pair_aligned(int idx)
+{
+    if(idx<0 || idx>=AXIS_NUM) return 0;
+    AxisCtrl_t *a=&g_axis[idx];
+    if(atomic_load_explicit(&a->position_blocked,memory_order_acquire)) return 0;
+    if(a->slave_count!=2) return 1;
+    int64_t skew=atomic_load_explicit(&a->pair_skew,memory_order_acquire);
+    int tol=axis_skew_limit(a,g_homing_cfg.axis[idx].gantry_align_tol_pulse);
+    return skew<=tol && skew>=-(int64_t)tol;
+}
+
+// P0-1: 多轴串行回零
 // @Context: Non-RealTime (parser_thread 或 SMC_HomeAll 触发路径)
 // 调用方: G28 parser (SOURCE_PARSER), SMC_HomeAll/HomeOrder worker (SOURCE_MANUAL)
 //
 // v1.5 (2026-08-28): m35 目标 = 当前激活 WCS 逻辑零点 (G54 偏置默认 0 时
 //   = 上电锚定机械零点)。逐轴刷新 method/target (axis_homing 以此为准)。
-// 任一轴 FAULT → 回滚所有已成功轴 (homing_shift + current_cmd_pos) 到快照值 (v2: home_offset 常量不动)
-// 返回: 0=全部成功, -1=有轴 FAULT (已回滚)
+// m35 已实际移动，失败时保留最后指令位置，禁止向旧快照跳回。
+// 返回 0 表示全部成功，-1 表示拒绝或故障。
 int axis_homing_multi(const int *axis_indices, int count, int source)
 {
     if (overtravel_locked()) return -1;
@@ -2520,6 +2468,38 @@ int axis_homing_multi(const int *axis_indices, int count, int source)
             if (axis_indices[i] < 0 || axis_indices[i] >= AXIS_NUM || g_homing_cfg.axis[axis_indices[i]].method != 35) return -1;
     }
     if (axis_indices == NULL || count <= 0) return -1;
+
+    /* 参考点 (2026-12-03): 待回零轴必须已建立参考 (m35 的目标是 G53 里的坐标, 参考不对则
+     * 目标无意义), 且目标须落在该轴软限位内 (m35 运动块自身不查软限位)。整批拒绝, 不起步。 */
+    for (int i = 0; i < count && i < AXIS_NUM; i++) {
+        int idx = axis_indices[i];
+        if (idx < 0 || idx >= AXIS_NUM) return -1;
+        if (atomic_load_explicit(&g_axis[idx].referenced, memory_order_acquire) == 0) {
+            printf("[Homing] %s 未建立参考, 拒绝回零\n", g_axis[idx].axis_name);
+            EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004C, idx,
+                             "homing rejected: axis not referenced");
+            return -1;
+        }
+        AxisCtrl_t *a=&g_axis[idx];
+        if(a->ref_type==1 && g_homing_cfg.axis[idx].method!=35) return -1;
+        if(!axis_pair_aligned(idx)){
+            EventLogger_Push(SEVERITY_ALARM,SOURCE_DRIVE,0x0057,idx,
+                             "gantry skew: homing rejected, check alignment");
+            return -1;
+        }
+        if (axis_sl_active(&g_axis[idx])) {
+            double tgt = (g_coord_mgr.current_coord == COORD_G53) ? 0.0
+                : g_coord_mgr.work_offsets[g_coord_mgr.current_coord - 1][idx];
+            if (tgt > axis_upper(&g_axis[idx]) || tgt < axis_lower(&g_axis[idx])) {
+                printf("[Homing] %s 回零目标 %.3f 超软限位 [%.2f, %.2f], 拒绝\n",
+                       g_axis[idx].axis_name, tgt,
+                       axis_lower(&g_axis[idx]), axis_upper(&g_axis[idx]));
+                EventLogger_Push(SEVERITY_WARN, (uint8_t)source, 0x0024, idx,
+                                 "homing target outside soft limit");
+                return -1;
+            }
+        }
+    }
 
     // ① 快照所有目标轴 (rollback 用). v2: snapshot homing_shift (home_offset 是常量, 无需 snapshot).
     HomingRollbackEntry_t snaps[AXIS_NUM];
@@ -2638,6 +2618,9 @@ int axis_homing_multi(const int *axis_indices, int count, int source)
                    i, g_axis[idx].axis_name);
             for (int j = 0; j <= i && j < AXIS_NUM; j++) {
                 int rb_idx = snaps[j].axis_idx;
+                /* Physical m35 moves cannot be undone by restoring an old
+                 * command. Keep the last issued point, including on a pair. */
+                if(g_homing_cfg.axis[rb_idx].method==35) continue;
                 for (int s = 0; s < snaps[j].slave_count_snapshot; s++) {
                     // v2: 回滚 homing_shift (home_offset 是常量, 不需要回滚)
                     g_axis[rb_idx].homing_shift[s] = snaps[j].homing_shift_snapshot[s];
@@ -2646,7 +2629,7 @@ int axis_homing_multi(const int *axis_indices, int count, int source)
                 g_interpolator.current_pos[rb_idx] = snaps[j].current_cmd_pos_snapshot;
             }
             EventLogger_Push(SEVERITY_ALARM, source, 0x0008, idx,
-                             "homing fault, rolled back all axes");
+                             "homing fault, physical axes retain last command");
             atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
             // 把 homing_state 重置为 FAULT (axis_homing 内部已设)
             // 注: time_scale 由 alarm_reset (报警清除) 路径恢复, 此处 alarm 已置位.

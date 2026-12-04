@@ -50,6 +50,7 @@
 #include "periph_bus.h"        /* P1-5: F/G 区镜像 (atomic/seqlock 读) */
 #include "kinematics.h"        /* P3: g_kin_config / KIN_HEAD_HEAD */
 #include "param_store.h"       /* P3: CNC.Config 配置面 (写入即存 + WriteProtect) */
+#include "overtravel.h"
 #include "ecat_core.h"         /* 2026-11-27: ecat_servo_err_code (Axis.DriveAlarmCode) */
 
 /* ---- 配置常量 ---- */
@@ -162,6 +163,9 @@ typedef enum {
     OV_MPG_DEVICE_STATE,     /* Int32: 0 无 1 虚拟 2 USB */
     OV_MPG_SCALE,            /* Double: 每计数位移 mm/count */
     OV_MPG_MOVING,           /* Boolean: RT 追目标规划器活动 */
+    /* ---- 参考点 (2026-12-03): 快照 v7 镜像 ---- */
+    OV_HOME_REFERENCED_MASK, /* UInt32: bit i = 轴 i G53 已建立参考 (全轴建立 = 可跑程序) */
+    OV_AXIS_REFERENCED,      /* 每轴 Boolean: 该轴 G53 已建立 (0 = 只允许点动/手轮) */
     OV_KIND_COUNT
 } OpcVarKind;
 
@@ -205,7 +209,10 @@ typedef enum {
     OM_PLC_FORCECLEAR,
     /* ---- MPG 手轮 (2026-12-02): CNC.Mpg 方法 (Boolean out, 运行时语义) ---- */
     OM_MPG_INJECT,
-    OM_MPG_CONFIG
+    OM_MPG_CONFIG,
+    /* ---- 参考点 (2026-12-03): CNC.Home.SetReference (Int32 out = SMC_SetReference 返回码;
+     *      改档案 + 重定义 G53 → 走 config_cb 写保护) ---- */
+    OM_HOME_SET_REFERENCE
 } OpcMethodKind;
 
 /* P3: 配置写保护 (server 级开关, 仿 Fanuc PWE 参数写使能)。
@@ -267,7 +274,7 @@ static int32_t derive_machine_status(void)
     SMC_Snapshot_t snap = {0};   /* 兜底清零: 1000 次重试全落在写窗口时防 UB */
     SnapshotHub_ReadLatest(&snap);   /* -1 时 *out 亦是最后一次拷贝, best-effort */
 
-    if (snap.sys_alarm_state == 1)
+    if (snap.sys_alarm_state == 1 || overtravel_locked())
         return CNC_ST_ALARM;
 
     int hstate = 0, haxis = 0;
@@ -350,7 +357,7 @@ static void resolve_program_path(const char *in, char *out, size_t outsz)
 }
 
 /* Alarm.List 缓存: EventLogger 无新事件时跳过重扫 (读回调可能 10ms 级采样) */
-static char     g_alarm_cache[OPCUA_ALARM_MAX][96];
+static char     g_alarm_cache[OPCUA_ALARM_MAX + 4*AXIS_NUM][224];
 static int      g_alarm_cache_n;
 static uint64_t g_alarm_cache_seq;
 
@@ -359,7 +366,7 @@ static uint64_t g_alarm_cache_seq;
  *        收集 severity>=ALARM 的最后 OPCUA_ALARM_MAX 条, 格式
  *        "code|severity|source|text" (契约 §3)。
  * @return 缓存内报警条数 (0=无报警) */
-static int build_alarm_list(void)
+static int build_event_alarm_list(void)
 {
     uint64_t wseq = EventLogger_GetWriteSeq();
     if (wseq == g_alarm_cache_seq)
@@ -384,6 +391,8 @@ static int build_alarm_list(void)
                 continue;
             }
             if (ev[i].severity < SEVERITY_ALARM) continue;
+            /* The live latch supplies these rows, including after acknowledgment. */
+            if (ev[i].source == SOURCE_DRIVE && (ev[i].code == 0x0060 || ev[i].code == 0x0061)) continue;
             if (g_alarm_cache_n == OPCUA_ALARM_MAX) {
                 /* 滚动: 丢最旧, 留最新 */
                 memmove(g_alarm_cache[0], g_alarm_cache[1],
@@ -401,6 +410,41 @@ static int build_alarm_list(void)
     }
     return g_alarm_cache_n;
 }
+
+// @Context: Non-RealTime Background Thread (OPC UA server).
+// Keep the four-field alarm contract. Each mechanical letter/direction/cause
+// gets a stable number independent of profile order and the phase text.
+static int build_alarm_list(void)
+{
+    int n = build_event_alarm_list();
+    for (int a = 0; a < AXIS_NUM; ++a) {
+        for (int d = 0; d < 2; ++d) {
+            unsigned state = overtravel_alarm_state(a, d);
+            char axis = g_axis[a].axis_name[0];
+            if (axis < 'A' || axis > 'Z') continue;
+            int id = 2*(axis - 'A') + d;
+            char sign = d ? '-' : '+';
+            if (state & OT_TRIPPED) {
+                const char *phase = state & OT_BRAKING ? "正在制动" :
+                    state & OT_INVALID ? "输入未知，禁止退限" :
+                    !(state & OT_ACTIVE) ? "开关已释放，报警仍锁存" :
+                    state & OT_RETREAT ? "开关仍有效，仅允许反向退限" :
+                    "开关仍有效，运动已锁定";
+                snprintf(g_alarm_cache[n++], sizeof(g_alarm_cache[0]),
+                         "%u|%u|%u|%c%c 限位触发：%s", 0x6000u + id,
+                         SEVERITY_ALARM, SOURCE_DRIVE, axis, sign, phase);
+            }
+            if (state & OT_LOST) {
+                snprintf(g_alarm_cache[n++], sizeof(g_alarm_cache[0]),
+                         "%u|%u|%u|%c%c 限位输入失效：%s", 0x6100u + id,
+                         SEVERITY_ALARM, SOURCE_DRIVE, axis, sign,
+                         state & OT_INVALID ? "输入未知，运动已锁定" : "输入已恢复，报警仍锁存");
+            }
+        }
+    }
+    return n;
+}
+
 
 /* ISO8601 UTC 时间串 */
 static void format_datetime(char *out, size_t outsz)
@@ -616,7 +660,7 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
     case OV_ALARM_LIST: {
         int n = build_alarm_list();
         if (n > 0) {
-            UA_String arr[OPCUA_ALARM_MAX];
+            UA_String arr[OPCUA_ALARM_MAX + 4*AXIS_NUM];
             for (int i = 0; i < n; i++)
                 arr[i] = UA_STRING(g_alarm_cache[i]);
             /* 深拷贝, 栈数组指向静态缓存无需释放 */
@@ -752,6 +796,20 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
         break;
     }
 
+    case OV_AXIS_REFERENCED: {
+        /* 参考点 (2026-12-03): 快照 v7, 该轴 G53 是否已建立 */
+        UA_Boolean v = (ctx->axis_idx >= 0 && ctx->axis_idx < AXIS_NUM)
+                       ? (UA_Boolean)(snap.axis_referenced[ctx->axis_idx] != 0) : false;
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_HOME_REFERENCED_MASK: {
+        UA_UInt32 v = 0;
+        for (int i = 0; i < AXIS_NUM; i++)
+            if (snap.axis_referenced[i]) v |= (1u << i);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_UINT32]);
+        break;
+    }
     case OV_HOME_STATE: {
         /* 与 SMC_GetHomingState 同源: 0=IDLE 1=PENDING 2=RUNNING 3=DONE 4=FAULT
          * (Machine.Status 派生 HOMING 态亦用此状态) */
@@ -1494,6 +1552,24 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         break;
     }
 
+    /* ---- 参考点 (2026-12-03): CNC.Home.SetReference ---- */
+    case OM_HOME_SET_REFERENCE: {
+        /* in: String axis, Double g53Pos → SMC_SetReference (标定 / 参考丢失后重新采纳)。
+         * 返回码 = API 返回值: 0=成功, -1=前置条件不满足, -3=RT 拒绝 (轴忙), -4=位置非法,
+         * -5=未启用软限位, -6=非绝对式轴; -2 仍是本回调的"写保护"。
+         * 改档案 + 重定义 G53, 故走写保护。 */
+        if (inputSize != 2 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_STRING]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_DOUBLE]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        UA_String *s = (UA_String *)input[0].data;
+        if (s && s->length > 0 && s->data)
+            axis_letter = (char)toupper((unsigned char)((char *)s->data)[0]);
+        rc = (axis_letter != '\0')
+           ? SMC_SetReference(axis_letter, *(UA_Double *)input[1].data) : -1;
+        break;
+    }
+
     default:
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -1813,6 +1889,8 @@ static void build_axis_nodes(UA_Server *s, const UA_NodeId axis_parent)
         /* 契约 §25 (2026-11-27 落地): 伺服状态字 + 驱动器故障码 */
         { "StatusWord",       OV_AXIS_STATUS_WORD,  UA_TYPES_UINT16  },
         { "DriveAlarmCode",   OV_AXIS_DRIVE_ALARM,  UA_TYPES_INT32   },
+        /* 参考点 (2026-12-03): 该轴 G53 是否已建立 (快照 v7) */
+        { "Referenced",       OV_AXIS_REFERENCED,   UA_TYPES_BOOLEAN },
     };
 
     for (int letter = 0; letter < 26; letter++) {
@@ -2165,6 +2243,19 @@ static void build_address_space(UA_Server *s)
         add_method(s, "Home.SetOrigin", ns_home, "SetOrigin",
                    "set current position as active WCS origin (no motion)",
                    OM_HOME_SET_ORIGIN, &in, 1);
+    }
+    /* 参考点 (2026-12-03): 逐轴 G53 是否已建立 (bit i = 轴 i) + SetReference 方法
+     * (标定 / 参考丢失后重新采纳; 改档案 → 注册为 config 方法, 受 WriteProtect 约束) */
+    add_var(s, "Home.ReferencedMask", ns_home, "ReferencedMask",
+            &UA_TYPES[UA_TYPES_UINT32].typeId, OV_HOME_REFERENCED_MASK, -1, false, -1);
+    {
+        UA_Argument in[2] = {
+            arg_in_string("axis", "axis letter"),
+            arg_in_double("g53Pos", "current G53 coordinate of this axis (0 = set zero here)")
+        };
+        add_config_method(s, "Home.SetReference", ns_home, "SetReference",
+                          "tell the system where this axis is (calibrate / re-adopt G53 reference)",
+                          OM_HOME_SET_REFERENCE, in, 2);
     }
 
     UA_NodeId ns_jog = add_obj(s, "CNC.Jog", ns_cnc,

@@ -565,26 +565,27 @@ def sc_mutual_exclusion():
     jog_stop("Z")
     time.sleep(0.5)
     # --- 场景2: Homing 中调 JOG 应拒绝 ---
-    # sim 下 homing 极快, 用 HomeAll 拉长窗口, 立刻发 JOG
+    # 请求入队和 RT 开始执行之间可能仍为 IDLE。立即点动也必须被拒绝。
     eht, rht = homing_trigger("")
     detail["s2_home_trigger"] = (eht, rht)
     ej, rj = jog_start("X", 1, 20.0)
     detail["s2_jog_start"] = (ej, rj)
-    # 允许两种结果: 若 homing 已瞬时完成回 IDLE, JOG 可能成功(非缺陷);
-    # 仅当 homing 仍活跃却放行 JOG 才算失败 -- 此处以返回码记录, 不硬判。
-    if ej == 0 and rj == 0:
-        detail["s2_note"] = "JOG 被放行 (可能 homing 已瞬时 DONE, sim 时序限制)"
-    jog_stop("X")
+    if (eht, rht) != (0, 0) or (ej, rj) != (0, -1):
+        fails.append(f"S2: HomeAll={eht,rht}, JOG={ej,rj}, 期望回零成功且拒绝点动")
+        if (ej, rj) == (0, 0):
+            jog_stop("X")
     # v1.5 起 HomeAll 有物理行程 (S1 JOG 后 Z 离零点 ~5mm): 轮询至收尾再进 S3,
     # 否则 S3 的报警会打断进行中的回零 → FAULT(4) 是设计语义, 不构成互斥失败
     h2 = None
     deadline = time.time() + 12
     while time.time() < deadline:
         h2 = get_homing()
-        if h2 and h2["state"] in (0, 3, 4):
+        if h2 and h2["state"] in (3, 4):
             break
         time.sleep(0.05)
     detail["s2_post_state"] = h2["state"] if h2 else None
+    if not h2 or h2["state"] != 3:
+        fails.append("S2: 回零未正常完成")
     time.sleep(0.2)
     # --- 场景3: SafeLift 中调 Homing 应拒绝 ---
     ei, ri = inject_fault("X", 0)  # 触发 alarm -> SafeLift 自动 (需 auto=1 已配)
