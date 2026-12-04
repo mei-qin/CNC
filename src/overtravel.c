@@ -30,6 +30,19 @@ static double stop_cycles[AXIS_NUM];   /* cycles to stop from 1 unit/cycle at th
 static _Atomic unsigned int sim_words[PS_ECAT_TOPO_MAX];
 static atomic_uint latched, retreat_allowed;
 static atomic_int braking, retreat_command;
+/* Console process only. RPC has its own stop command. Once expired a
+ * delayed keyboard repeat must never restart the command. */
+static atomic_int hold_ticks = -1;
+
+// @Context: Non-RT console. Arm before requesting retreat, renew while held.
+int overtravel_console_hold(int start)
+{
+    if(start) { atomic_store(&hold_ticks,150); return 1; }
+    int left=atomic_load(&hold_ticks);
+    while(left>0)
+        if(atomic_compare_exchange_weak(&hold_ticks,&left,150)) return 1;
+    return 0;
+}
 static atomic_uint alarm_state[AXIS_NUM][2];
 
 // @Context: Non-RealTime Background Thread, one coherent record per direction.
@@ -375,6 +388,11 @@ void overtravel_rt_output(void)
         }
     } else {
         int cmd = atomic_load(&retreat_command);
+        if(cmd && atomic_load(&hold_ticks)>=0 && atomic_fetch_sub(&hold_ticks,1)<=1){
+            atomic_store(&hold_ticks,0);
+            atomic_store(&retreat_command,0);
+            cmd=0;
+        }
         unsigned allowed = atomic_load(&retreat_allowed) & motion.active;
         if (cmd && !motion.unknown && !atomic_load(&g_sys_alarm_state) && g_all_axis_op_ready) {
             unsigned request = cmd > 0 ? cmd : -cmd;
@@ -447,6 +465,8 @@ void overtravel_rt_reset(void)
 int overtravel_retreat(int axis, int direction, double speed)
 {
     if (axis < 0 || axis >= AXIS_NUM) return -1;
+    if ((direction != -1 && direction != 1) || axis_needs_reference(&g_axis[axis]) ||
+        !overtravel_locked() || !g_all_axis_op_ready) return -1;
     unsigned from = 1u << (2*axis + (direction > 0));
     /* RT publishes the per-direction state: only the limit that is still active
      * may be retreated from. Once the switch is released the operator resets instead. */

@@ -217,6 +217,7 @@ typedef struct {
     // 双驱轴上电瞬间 (RT 首周期, 使能前) 的主从逻辑偏差 (脉冲) = 相对标定时的倾斜变化量。
     // 使能后从驱伺服会把倾斜收掉, 所以上电校验只认这个采样值。单驱轴恒 0。
     int64_t  ref_powerup_tilt;
+    _Atomic int64_t encoder_sample[MAX_SLAVES_PER_AXIS]; /* diagnostic only, pulse+2^31+1, zero invalid */
     _Atomic int64_t pair_skew; /* one coherent RT sample; INT64_MAX when unavailable */
     int32_t enable_hold[MAX_SLAVES_PER_AXIS];
     int pair_limit_configured;

@@ -958,6 +958,10 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
              * readers must not combine positions from different PDO cycles. */
             for(int i=0;i<AXIS_NUM;i++){
                 AxisCtrl_t *a=&g_axis[i];
+                for(int k=0;k<a->slave_count;k++)
+                    atomic_store_explicit(&a->encoder_sample[k],fresh_positions ?
+                        (int64_t)axis_pdo_read_pos(a->slave_ids[k])-INT32_MIN+1 : 0,
+                        memory_order_relaxed);
                 if(a->slave_count==2)
                     atomic_store_explicit(&a->pair_skew,
                         fresh_positions?rt_feedback(a,0)-rt_feedback(a,1):INT64_MAX,

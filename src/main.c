@@ -1,3 +1,7 @@
+#include <math.h>
+#include <poll.h>
+#include <termios.h>
+#include "machine_start.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +111,7 @@ void wait_and_print_status() {
     usleep(100000);
     int timeout_s = 0;
     while(SMC_IsParserRunning() || !SMC_IsMotionDone()) {
+        if(overtravel_locked()) break;
         print_status_line();
         usleep(50000);
         if (++timeout_s > 1200) {  /* 50ms * 1200 = 60s */
@@ -118,14 +123,8 @@ void wait_and_print_status() {
     printf("\n");
 }
 
-int main(int argc, char *argv[])
+static int legacy_sim(char **argv)
 {
-    if (argc < 2) {
-        printf("用法: sudo %s <EtherCAT网卡名> (例如: sudo ./cnc_core eth0)\n", argv[0]);
-        printf("      sudo %s sim                  (纯软件仿真模式, 无需硬件)\n", argv[0]);
-        return 0;
-    }
-
     // ---- 仿真模式检测 ----
     if (strcmp(argv[1], "sim") == 0) {
         g_sim_mode = 1;
@@ -226,13 +225,15 @@ int main(int argc, char *argv[])
     // 6. 启动 EtherCAT 内核
     // ==========================================
     if (param_store_load() || param_store_apply_limits()) return 1;
+    for(const char *p="ZXYBC";*p;p++)
+        if(SMC_ConfigHoming(*p,35,10,0,1,30000)) return 1;
+    if(SMC_ConfigGantryAlign('Y',500,3000)||SMC_ConfigHomingAllEx("ZXYBC",0)) return 1;
     if (SMC_InitAndStart(argv[1]) != 0) {
         return -1;
     }
 
-    while(!g_all_axis_op_ready){
-        osal_usleep(100000);
-    }
+    if(!g_all_axis_op_ready) (void)SMC_WaitServoSettled(1000);
+    if(!g_all_axis_op_ready) return 0;
 
     printf("\n[系统] 上电物理原点已锚定 (G53 机械坐标建立)。\n");
 
@@ -242,208 +243,242 @@ int main(int argc, char *argv[])
     printf("[系统] G54 逻辑坐标系初始化完毕！准备接受操作员指令。\n");
 
     // ==========================================
-    // 7. 交互式控制台主循环
-    // ==========================================
-    int choice = -1;
-    while (1)
-    {
-        printf("\n----------------------------------------------\n");
-        printf("  1. 回归原点 (回到 G54 工件坐标 0,0,0,0,0)\n");
-        printf("  2. 设定原点 (将当前位置锚定为新 G54 原点)\n");
-        printf("  3. 相对点动 (智能量纲 JOG 面板)\n");
-        printf("  4. 加工图纸 (运行 G 代码文件)\n");
-        printf("  5. 刹车测试 (运行中途触发 Feedhold 暂停)\n");
-        printf("  6. 全轴回零 (Z→X→Y→B→C, method 35 软件法)\n");
-        if (g_sim_mode && overtravel_enabled()) {
-            printf("  7. 输入模拟 GL10 的站号、有效标记和输入字\n");
-            printf("  8. 确认越程报警 / 请求复位\n");
-            printf("  9. 单次反向退限\n");
+    return 0;
+}
+
+// @Context: Non-RT commissioning console only. Read whole commands so
+// malformed arguments cannot become the next menu selection.
+static int line(const char *prompt, char buf[256])
+{
+    fputs(prompt,stdout);
+    fflush(stdout);
+    if(!fgets(buf,256,stdin)) return 0;
+    char *end=strchr(buf,'\n');
+    if(!end){
+        int c;
+        while((c=getchar())!=EOF && c!='\n') {}
+        buf[0]=0;
+        puts("输入过长或不完整");
+    } else *end=0;
+    return 1;
+}
+
+// @Context: Non-RT, before EtherCAT startup. Never sample a PDO here.
+static int approve_start(void)
+{
+    char b[256];
+    printf("实机档案 %s，自动回零=%d\n",param_store_path(),param_store_get()->auto_on_init);
+    for(int i=0;i<AXIS_NUM;i++){
+        AxisCtrl_t *a=&g_axis[i];
+        if(!a->slave_count) continue;
+        printf("%s PPU=%.4f %s 站%d",a->axis_name,a->pulse_per_unit,
+               a->ref_type?"绝对":"上电锚定",a->slave_ids[0]);
+        if(a->slave_count==2) printf("/%d",a->slave_ids[1]);
+        for(int d=0;d<2;d++){
+            LimitSrcCfg_t c=(*limit_map_runtime())[i][d];
+            printf(" %c限位%s",d?'-':'+',c.configured && c.stop_distance>0?
+                   "已配置保护":"无越程制动");
         }
-        printf("  0. 关机退出\n");
-        printf("----------------------------------------------\n");
-        printf("请输入操作编号: ");
+        puts("");
+    }
+    puts("启动将请求伺服使能，请核对接线、急停、参考方式和自动回零设置。");
+    return line("输入 ENABLE 继续: ",b) && !strcmp(b,"ENABLE");
+}
 
-        if (scanf("%d", &choice) != 1) {
-            while(getchar() != '\n');
-            continue;
+static void limits(void)
+{
+    SmcLimitDiagEntry_t e[2*AXIS_NUM];
+    const char *state[]={"未配置","未知","正常","触发"};
+    const char *pin[]={"-","DI1","DI2","DI3","DI4","NL","PL"};
+    if(SMC_QueryLimitDiag(e)!=0){ puts("读取失败"); return; }
+    for(int j=0;j<2*AXIS_NUM;j++){
+        int i=j/2,d=j%2;
+        LimitSrcCfg_t c=(*limit_map_runtime())[i][d];
+        printf("%s%c %s ",g_axis[i].axis_name,d?'-':'+',state[e[j].result]);
+        if(c.configured){
+            printf("站%d ",c.slave);
+            if(limit_is_gl10(c.input)) printf("GL10_CH%d",c.input-LMIN_GL10_CH1+1);
+            else printf("%s",pin[c.input]);
+            printf(" %s raw=%08x 预算=%g %s alarm=0x%x",
+                c.input==LMIN_NL||c.input==LMIN_PL?"功能位":c.active_high?"高有效":"低有效",
+                e[j].raw_word,c.stop_distance,c.stop_distance>0?"保护":"仅监视",
+                overtravel_alarm_state(i,d));
         }
+        puts("");
+    }
+}
 
-        switch (choice)
-        {
-            case 7: {
-                if (!g_sim_mode || !overtravel_enabled()) break;
-                int sid, valid;
-                unsigned word;
-                printf("模拟 GL10 从站号、有效标记(0/1)、十六进制输入字: ");
-                if (scanf("%d %d %x", &sid, &valid, &word) == 3 &&
-                    (valid == 0 || valid == 1) && word <= 0xffffu)
-                    printf("输入结果 %d\n", overtravel_sim_input(sid, valid, word));
-                break;
+static void inspect(int mode)
+{
+    SmcRefState_t r[AXIS_NUM];
+    SMC_GetReference(r);
+    for(int i=0;i<AXIS_NUM;i++){
+        AxisCtrl_t *a=&g_axis[i];
+        if(!a->slave_count) continue;
+        if(mode==9 && a->slave_count!=2) continue;
+        printf("%s ",a->axis_name);
+        if(mode==8){
+            for(int k=0;k<a->slave_count;k++){
+                int64_t v=atomic_load(&a->encoder_sample[k]);
+                printf("站%d ",a->slave_ids[k]);
+                if(v) printf("raw=%lld ",(long long)(v-1+INT32_MIN));
+                else printf("无有效反馈 ");
             }
-            case 8:
-                if (g_sim_mode && overtravel_enabled())
-                    printf("复位受理结果 %d\n", SMC_ClearAlarm());
-                break;
-            case 9: {
-                if (!g_sim_mode || !overtravel_locked()) break;
-                char axis;
-                int direction;
-                double speed;
-                printf("机械轴、退限方向(-1/1)、速度(轴单位/s): ");
-                if (scanf(" %c %d %lf", &axis, &direction, &speed) == 3 &&
-                    (direction == -1 || direction == 1)) {
-                    int idx = toupper((unsigned char)axis) - 'A';
-                    idx = idx >= 0 && idx < 26 ? g_axis_map[idx] : -1;
-                    if (idx >= 0) printf("退限受理结果 %d\n", overtravel_retreat(idx, direction, speed));
-                }
-                break;
+        } else if(mode==9){
+            int64_t v=atomic_load(&a->pair_skew);
+            if(v==INT64_MAX) printf("偏差未知");
+            else printf("主减从=%lld 脉冲 (%g 轴单位)",(long long)v,v/a->pulse_per_unit);
+            if(a->pair_limit_configured)
+                printf(" 使能阈值=%d",axis_skew_limit(a,a->pair_limit));
+        } else if(mode==11){
+            printf("%s referenced=%d calibrated=%d G53指令=%g offset=%d",
+                r[i].type?"绝对":"上电锚定",r[i].referenced,r[i].calibrated,r[i].pos,r[i].offset[0]);
+            if(a->slave_count==2) printf(",%d",r[i].offset[1]);
+        } else {
+            printf("PPU=%.4f 软限位%s [%g,%g]",a->pulse_per_unit,
+                   axis_sl_active(a)?"生效":a->enable_soft_limit?"待建立参考":"关闭",
+                   a->soft_limit_neg,a->soft_limit_pos);
+        }
+        puts("");
+    }
+    if(mode==12) limits();
+}
+
+// @Context: Non-RT. Require two consecutive repeats before motion. The
+// independent RT expiry also stops retreat if this process stops polling.
+static void retreat(void)
+{
+    char b[256],axis,extra;
+    int dir;
+    double speed;
+    struct termios saved,raw;
+    if(!overtravel_locked() || tcgetattr(0,&saved)){
+        puts("需要越程锁定及交互终端，先检查输入并申请复位"); return;
+    }
+    if(!line("轴 反向方向(-1/1) 速度(轴单位/s): ",b) ||
+       sscanf(b," %c%d%lf %c",&axis,&dir,&speed,&extra)!=3 ||
+       (dir!=1 && dir!=-1) || !isfinite(speed) || speed<=0) return;
+    axis=toupper((unsigned char)axis);
+    if(axis<'A'||axis>'Z'||!SMC_IsAxisConfigured(axis)) return;
+    int i=g_axis_map[axis-'A'];
+    puts("按住小写 r 连发退限，其他键停止。断续超过150周期停止，松键有延迟。");
+    raw=saved;
+    raw.c_lflag &= ~(ICANON|ECHO|ISIG);
+    raw.c_cc[VMIN]=1;
+    raw.c_cc[VTIME]=0;
+    if(tcsetattr(0,TCSAFLUSH,&raw)) return;
+    int seen=0,moving=0;
+    struct pollfd p={0,POLLIN,0};
+    for(;;){
+        int n=poll(&p,1,seen?150:5000);
+        if(!n && seen && !moving){ seen=0; continue; }
+        char key;
+        if(n!=1 || p.revents!=POLLIN || read(0,&key,1)!=1 || key!='r') break;
+        if(!seen){ seen=1; continue; }
+        if(!moving){
+            // Dedicated retreat cannot fall through to ordinary JOG on unlock.
+            overtravel_console_hold(1);
+            if(!SMC_IsServoAxisReady(i)||overtravel_retreat(i,dir,speed)){
+                puts("退限被拒绝，请检查参考、方向、报警与复位状态"); break;
             }
-            case 1:
-                printf("\n[执行] 正在全轴联动回归 G54 原点...\n");
-                SMC_GoZero(SMC_AXIS_ALL, 1500.0);
-                wait_and_print_status();
-                break;
+            moving=1;
+        } else if(!overtravel_moving() || !overtravel_console_hold(0)) break;
+    }
+    overtravel_stop_retreat();
+    tcsetattr(0,TCSAFLUSH,&saved);
+    puts("退限请求已撤销，请核对反馈和限位");
+}
 
-            case 2:
-                printf("\n[执行] 正在将当前物理位置设定为全新的 G54 零点...\n");
-                SMC_SetZero(SMC_AXIS_ALL);
-                printf("[成功] 坐标系偏移矩阵已更新！\n");
-                break;
-
-            case 3:
-            {
-                char ax = 'X';
-                double dist = 0.0, spd = 1000.0;
-                printf("\n--- 智能量纲 JOG 面板 ---\n");
-                printf("请选择轴 (X/Y/Z/A/B, *=全轴): ");
-                scanf(" %c", &ax);
-                ax = toupper((unsigned char)ax);
-
-                // 智能单位提示
-                if (ax == 'A' || ax == 'B') {
-                    printf("请输入移动角度 (度, 正负代表方向): ");
-                    scanf("%lf", &dist);
-                    printf("请输入移动速度 (度/s): ");
-                    scanf("%lf", &spd);
-                } else if (ax >= 'X' && ax <= 'Z') {
-                    printf("请输入移动距离 (mm, 正负代表方向): ");
-                    scanf("%lf", &dist);
-                    printf("请输入移动速度 (mm/s): ");
-                    scanf("%lf", &spd);
-                } else if (ax == '*') {
-                    printf("全轴测试，请输入统一位移数值: ");
-                    scanf("%lf", &dist);
-                    printf("请输入统一目标速度: ");
-                    scanf("%lf", &spd);
-                } else {
-                    printf("[错误] 无效轴字母 '%c'\n", ax);
-                    break;
-                }
-
-                printf("\n[执行] 下发 JOG 指令: 轴[%c] 移动 %.3f, 速度 %.1f...\n", ax, dist, spd);
-                SMC_MoveRelative(ax, dist, spd);
-                wait_and_print_status();
-                break;
-            }
-
-            case 4:
-            {
-                char filename[64];
-                printf("\n请输入要运行的 G代码 文件名 (如 test.txt): ");
-                scanf("%s", filename);
-                printf("[执行] 开始后台加工图纸 %s...\n", filename);
-                if (SMC_RunGCodeFile(filename) == 0) {
-                    wait_and_print_status();
-                    printf("\n[成功] 加工完美结束！零件已产出！\n");
-                }
-                break;
-            }
-
-            case 5:
-                printf("\n[执行] 启动加工 test.txt，并在 3 秒后触发平滑刹车暂停测试...\n");
-                if (SMC_RunGCodeFile("test.txt") == 0) {
-
-                    for(int i=0; i<30; i++) {
-                        print_status_line();
-                        usleep(100000);
-                    }
-
-                    printf("\n\n[干预] 收到进给保持(Feedhold)指令！系统正在平滑刹车...\n");
-                    SMC_PauseProcessing();
-
-                    for(int i=0; i<30; i++) {
-                        print_status_line();
-                        usleep(100000);
-                    }
-
-                    printf("\n\n[干预] 收到恢复(Resume)指令！系统正在平滑加速恢复轨迹...\n");
+int main(int argc,char **argv)
+{
+    if(argc<2 || argc>3 || (argc==3 && strcmp(argv[2],"hw"))){
+        puts("cnc_test <网卡> [hw] | sim [hw]"); return 1;
+    }
+    setvbuf(stdin,NULL,_IONBF,0);
+    setvbuf(stdout,NULL,_IOLBF,0);
+    int sim=!strcmp(argv[1],"sim");
+    char b[256],axis,extra;
+    if(sim && argc==3) printf("仿真档案 %s，显式指定时标定可写入，请使用副本。\n",param_store_path());
+    if(!sim){
+        if(access(param_store_path(),R_OK)){ perror("无法读取实机档案"); return 1; }
+    }
+    if((sim && argc==2 ? legacy_sim(argv) : kernel_init_hw(argv[1],sim?NULL:approve_start))) return 1;
+    inspect(12);
+    inspect(11);
+    for(;;){
+        puts("\n1 回工件零点  2 设置工件零点  3 相对移动  4 G代码  5 制动测试  6 按配置回零\n"
+             "7 实时限位  8 编码器脉冲  9 双驱偏差  10 机械参考标定  11 参考状态\n"
+             "12 软硬限位配置  13 报警复位  14 反向退限  0 退出");
+        if(sim) puts("15 模拟GL10输入");
+        int op;
+        if(!line("选择> ",b)) break;
+        if(sscanf(b,"%d %c",&op,&extra)!=1) continue;
+        if(!op) break;
+        double x,v;
+        switch(op){
+        case 1: SMC_GoZero(SMC_AXIS_ALL,1500); wait_and_print_status(); break;
+        case 2: SMC_SetZero(SMC_AXIS_ALL); break;
+        case 3:
+            if(!line("轴(*全轴) 位移 速度(轴单位/s): ",b) ||
+               sscanf(b," %c%lf%lf %c",&axis,&x,&v,&extra)!=3 ||
+               !isfinite(x)||!isfinite(v)||v<=0) break;
+            axis=toupper((unsigned char)axis);
+            if(axis!='*'&&!SMC_IsAxisConfigured(axis)) break;
+            SMC_MoveRelative(axis,x,v);
+            wait_and_print_status();
+            break;
+        case 4:
+            if(line("文件名: ",b)&&*b && !SMC_RunGCodeFile(b)) wait_and_print_status();
+            break;
+        case 5:
+            if(!SMC_RunGCodeFile("test.txt")){
+                sleep(3);
+                SMC_PauseProcessing();
+                if(line("输入 RESUME 恢复: ",b)&&!strcmp(b,"RESUME")){
                     SMC_ResumeProcessing();
-
                     wait_and_print_status();
                 }
-                break;
-
-            case 6:
-            {
-                /* cnc_test 不加载 machine_profile.ini, 回零参数就地按 param_store
-                 * 编译期默认值配置 (method 35 = 走回当前 WCS 零点, 不依赖 home switch)。
-                 * 配置时机: parser 空闲期允许 (本菜单态必然满足)。 */
-                static const char order[] = "ZXYBC";
-                static const double homing_speed = 10.0;   /* mm/s, 与档案默认一致 */
-                int cfg_ok = 1;
-                for (const char *p = order; *p; ++p) {
-                    if (SMC_ConfigHoming(*p, 35, homing_speed, 0.0, 1, 30000) != 0) {
-                        printf("[错误] 轴 %c 回零参数配置失败 (method 35 要求轴已配置)\n", *p);
-                        cfg_ok = 0;
-                    }
-                }
-                /* 双驱 Y 锚定前预对中 (与 hw 档案一致: ppu × 0.05mm = 500 pulse) */
-                if (SMC_ConfigGantryAlign('Y', 500, 3000) != 0)
-                    printf("[提示] Y 预对中未配置 (单驱/参数非法), 继续\n");
-                if (!cfg_ok || SMC_ConfigHomingAllEx(order, 0) != 0) {
-                    printf("[错误] 回零顺序配置失败, 已中止\n");
-                    break;
-                }
-
-                printf("\n[执行] 全轴串行回零 %s (method 35, 速度 %.1f mm/s)...\n",
-                       order, homing_speed);
-                int rc = SMC_HomeAll();
-                if (rc != 0) {
-                    printf("[错误] 回零提交被拒绝 (ret=%d): 检查报警/急停/其他子状态机占用\n", rc);
-                    break;
-                }
-
-                /* 等状态机收敛: 100ms 轮询, 上限 5 分钟 (5 轴 × 30s 超时) */
-                for (int t = 0; t < 3000; ++t) {
-                    int st = -1, cur_axis = -1;
-                    double pct = 0.0;
-                    if (SMC_GetHomingState(&st, &cur_axis, &pct) != 0) {
-                        printf("[错误] 回零状态查询失败\n");
-                        break;
-                    }
-                    if (t % 10 == 0) {
-                        print_status_line();
-                        printf("    回零 state=%d 当前轴=%d 进度=%.0f%%\n",
-                               st, cur_axis, pct * 100.0);
-                    }
-                    if (st == 3) { printf("\n[成功] 全轴回零完成 (DONE)\n"); break; }
-                    if (st == 4) { printf("\n[报警] 回零失败 (FAULT), 需人工介入后 Reset\n"); break; }
-                    if (st == 0 && t > 0) { printf("\n[提示] 回零回到 IDLE (可能被取消)\n"); break; }
-                    usleep(100000);
-                }
-                break;
             }
-
-            case 0:
-                printf("\n[退出] 收到关机指令，准备断开伺服动力...\n");
-                SMC_Close();
-                return 0;
-
-            default:
-                printf("\n[错误] 无效的指令编号！\n");
-                break;
+            break;
+        case 6:
+            if(line("确认已配置回零方式及顺序，输入 HOME 执行: ",b)&&!strcmp(b,"HOME"))
+                printf("回零提交=%d\n",SMC_HomeAll());
+            break;
+        case 7: {
+            struct pollfd p={0,POLLIN,0};
+            puts("回车返回");
+            do { limits(); } while(isatty(0)&&poll(&p,1,300)==0);
+            if(isatty(0)) line("",b);
+            break;
+        }
+        case 8: case 9: case 11: case 12: inspect(op); break;
+        case 10:
+            if(!line("轴 当前实测G53坐标: ",b) ||
+               sscanf(b," %c%lf %c",&axis,&x,&extra)!=2 || !isfinite(x)) break;
+            axis=toupper((unsigned char)axis);
+            inspect(8);
+            inspect(9);
+            printf("将当前位置标为 %c=%.10g，双驱须先确认机械对齐。标定后复核工件零点。\n",axis,x);
+            if(line("输入 SET 确认覆盖参考: ",b)&&!strcmp(b,"SET")){
+                int rc=SMC_SetReference(axis,x);
+                printf("标定结果=%d %s\n",rc,!rc?"完成，请核对档案和重启读数":
+                       rc==-5?"缺软限位，参考未建立":rc==-7?"保存失败，须重新标定":"拒绝");
+                inspect(11);
+            }
+            break;
+        case 13: printf("复位提交=%d，请复查报警与输入\n",SMC_ClearAlarm()); break;
+        case 14: retreat(); break;
+        case 15: {
+            int sid,valid;
+            unsigned word;
+            if(sim && line("站号 有效(0/1) 十六进制输入字: ",b) &&
+               sscanf(b,"%d%d%x %c",&sid,&valid,&word,&extra)==3 && (valid==0||valid==1))
+                printf("输入结果=%d\n",overtravel_sim_input(sid,valid,word));
+            break;
+        }
+        default: puts("无效选择");
         }
     }
-
+    SMC_Close();
     return 0;
 }

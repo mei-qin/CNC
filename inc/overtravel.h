@@ -33,5 +33,6 @@ void overtravel_rt_output(void);
 void overtravel_rt_reanchor(int axis);
 void overtravel_rt_reset(void);
 int overtravel_retreat(int axis, int direction, double speed);
+int overtravel_console_hold(int start);
 void overtravel_stop_retreat(void);
 #endif
