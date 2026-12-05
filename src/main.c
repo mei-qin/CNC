@@ -1,5 +1,6 @@
 #include <math.h>
 #include <poll.h>
+#include <signal.h>
 #include <termios.h>
 #include "machine_start.h"
 #include <stdio.h>
@@ -17,6 +18,9 @@
 #include "macro_eval.h"   // 宏变量环境初始化
 #include "sim_drive.h"    // g_sim_rt_cycle (RT cycle 诊断)
 #include "event_logger.h" // P0 (2026-09-02): cnc_test 事件落盘 (对齐 rpc_server 两入口)
+#include "mpg.h"         // M2 (2026-12-05): 手轮共享快照 (mpg_shared_init)
+#include "mpg_usb.h"     // M2 (2026-12-05): USB 物理手轮 hidraw 设备层
+#include "mpg_trace.h"   // M2 (2026-12-05): 实机 MPG 轨迹 CSV 采样器 (MPG_TRACE=1 启用)
 
 // ============================================================================
 // 动态轴坐标信息构建（安全 snprintf 拼接，防溢出）
@@ -52,6 +56,14 @@ static double   g_last_ts_sec = 0.0;
 static int      g_sim_debug = -1;   // -1=未初始化, 0=简洁, 1=详细诊断
 
 extern _Atomic int g_sys_alarm_state;
+
+/* 停机请求 (2026-12-04): 信号处理函数只置标志 (async-signal-safe), 关机动作由
+ * main 收尾调用 SMC_Close。此前本进程没有处理函数: Ctrl-C/kill 直接杀进程,
+ * RT 线程随之消失, 驱动器只能等总线超时掉力矩 → 伺服中断报警。 */
+// @Context: signal handler (async, 非 RT 上下文)
+// @Danger: 只允许 sig_atomic_t 写, NO PRINTF, NO MALLOC, NO LOCK.
+static volatile sig_atomic_t g_quit_signal = 0;
+static void on_quit_signal(int sig) { (void)sig; g_quit_signal = 1; }
 
 static double monotonic_ts_sec(void) {
     struct timespec ts;
@@ -111,6 +123,7 @@ void wait_and_print_status() {
     usleep(100000);
     int timeout_s = 0;
     while(SMC_IsParserRunning() || !SMC_IsMotionDone()) {
+        if(g_quit_signal) break;      /* Ctrl-C: 不再等这一段跑完, 直接走优雅下电 */
         if(overtravel_locked()) break;
         print_status_line();
         usleep(50000);
@@ -222,6 +235,35 @@ static int legacy_sim(char **argv)
     SMC_ConfigSoftLimit('B', 1, -110.0, 110.0);          // B 轴 (摆头行程)
 
     // ==========================================
+    // 5.5 MPG 手轮 (2026-12-05): 共享快照初始化 + 虚拟注入配置 + USB 手轮线程
+    //     须早于 SMC_InitAndStart (RT 首拍对齐基线; mpg_shared_init 置 epoch=1)。
+    //     SMC_MpgConfigure 走 param_store_notify_mpg: vel_mode=0 / accel=0.5 与档案
+    //     默认等值 → 早退, 不回写 machine_profile.ini。
+    //     USB 线程用 MPG_USB_ENABLE=1 门控 (与 rpc_server 非 hw 路径同款)。
+    // ==========================================
+    mpg_shared_init();
+    SMC_MpgConfigure(0, 0.5, 1);
+    {
+        MpgShared_t s;
+        mpg_read_current(&s);
+        s.scale_mm = 0.01;
+        mpg_commit(&s);
+    }
+    {
+        const char *usb = getenv("MPG_USB_ENABLE");
+        if (usb && atoi(usb) == 1) {
+            if (mpg_usb_start() != 0)
+                printf("[系统] MPG USB: 线程启动失败 (手轮不可用, 虚拟注入不受影响)\n");
+        }
+        /* M2 (2026-12-05): MPG 轨迹 CSV (排障用, 非实时只读采样) */
+        const char *tr = getenv("MPG_TRACE");
+        if (tr && atoi(tr) == 1) {
+            if (mpg_trace_start(0) != 0)
+                printf("[系统] MPG TRACE: 启动失败 (不影响内核)\n");
+        }
+    }
+
+    // ==========================================
     // 6. 启动 EtherCAT 内核
     // ==========================================
     if (param_store_load() || param_store_apply_limits()) return 1;
@@ -331,8 +373,12 @@ static void inspect(int mode)
             if(a->pair_limit_configured)
                 printf(" 使能阈值=%d",axis_skew_limit(a,a->pair_limit));
         } else if(mode==11){
-            printf("%s referenced=%d calibrated=%d G53指令=%g offset=%d",
-                r[i].type?"绝对":"上电锚定",r[i].referenced,r[i].calibrated,r[i].pos,r[i].offset[0]);
+            /* 上电=本次 bring-up 首周期锚定的实测位置 (轴单位)。两次上下电之间不动
+             * 机床, 两次读数相同 = 编码器断电保持 (绝对式), 不同 = 增量式。
+             * 逐站原始脉冲 (0x6064) 用菜单 8; 该值在轴未动时等于上电读数。 */
+            printf("%s referenced=%d calibrated=%d G53指令=%g 上电=%.4f offset=%d",
+                r[i].type?"绝对":"上电锚定",r[i].referenced,r[i].calibrated,r[i].pos,
+                r[i].powerup_pos,r[i].offset[0]);
             if(a->slave_count==2) printf(",%d",r[i].offset[1]);
         } else {
             printf("PPU=%.4f 软限位%s [%g,%g]",a->pulse_per_unit,
@@ -396,6 +442,21 @@ int main(int argc,char **argv)
     }
     setvbuf(stdin,NULL,_IONBF,0);
     setvbuf(stdout,NULL,_IOLBF,0);
+
+    /* Ctrl-C / kill / 终端断开 → 优雅下电 (2026-12-04)。
+     * 显式不设 SA_RESTART: 阻塞中的 fgets() 以 EINTR 返回 NULL → line() 返回 0
+     * → main 跳出菜单 → SMC_Close() 走完整的抱闸/CiA402 降级时序。 */
+    // @Context: Non-RT main thread, 启动早期
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_quit_signal;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT,  &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGHUP,  &sa, NULL);
+    }
+
     int sim=!strcmp(argv[1],"sim");
     char b[256],axis,extra;
     if(sim && argc==3) printf("仿真档案 %s，显式指定时标定可写入，请使用副本。\n",param_store_path());
@@ -403,9 +464,15 @@ int main(int argc,char **argv)
         if(access(param_store_path(),R_OK)){ perror("无法读取实机档案"); return 1; }
     }
     if((sim && argc==2 ? legacy_sim(argv) : kernel_init_hw(argv[1],sim?NULL:approve_start))) return 1;
+    if(g_quit_signal){   /* 启动/使能期间就收到信号: 伺服已上电, 仍须走优雅下电 */
+        puts("\n[系统] 启动期间收到退出信号, 开始优雅下电...");
+        SMC_Close();
+        return 0;
+    }
     inspect(12);
     inspect(11);
     for(;;){
+        if(g_quit_signal) break;      /* Ctrl-C/SIGTERM: 收尾走 SMC_Close 优雅下电 */
         puts("\n1 回工件零点  2 设置工件零点  3 相对移动  4 G代码  5 制动测试  6 按配置回零\n"
              "7 实时限位  8 编码器脉冲  9 双驱偏差  10 机械参考标定  11 参考状态\n"
              "12 软硬限位配置  13 报警复位  14 反向退限  0 退出");
@@ -445,10 +512,13 @@ int main(int argc,char **argv)
                 printf("回零提交=%d\n",SMC_HomeAll());
             break;
         case 7: {
+            /* 实时限位: 每 300ms 整屏刷新, 按任意单键立即返回。
+             * 旧实现先 poll 再 line("") — 非回车键会让 line() 阻塞等换行, 屏幕
+             * 停在最后一帧且没有任何提示, 操作员只能 Ctrl-C 强杀。 */
             struct pollfd p={0,POLLIN,0};
-            puts("回车返回");
-            do { limits(); } while(isatty(0)&&poll(&p,1,300)==0);
-            if(isatty(0)) line("",b);
+            puts("实时限位 (300ms 刷新, 按任意键返回)");
+            do { limits(); } while(!g_quit_signal && isatty(0) && poll(&p,1,300)<=0);
+            if(isatty(0)) tcflush(0,TCIFLUSH);   /* 丢弃返回键, 防止被下一级菜单当成命令 */
             break;
         }
         case 8: case 9: case 11: case 12: inspect(op); break;
@@ -479,6 +549,8 @@ int main(int argc,char **argv)
         default: puts("无效选择");
         }
     }
+    puts(g_quit_signal ? "\n[系统] 收到中断信号, 开始优雅下电 (SMC_Close)..."
+                       : "\n[系统] 正常退出, 开始优雅下电 (SMC_Close)...");
     SMC_Close();
     return 0;
 }

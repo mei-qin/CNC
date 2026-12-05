@@ -7,6 +7,8 @@
  *         CNC.Axis.<axis>.<attr> (轴对象 Browse 动态发现)
  *  方法: CNC.Program.Load/Start/Pause/Resume/Stop, CNC.System.Reset,
  *        CNC.Jog.Move — 回调直接调既有 SMC_* API (零运动逻辑重写)。
+ *        CNC.Overtravel.Retreat/Stop (2026-12-04): 越程退限, 心跳语义 — 上位机
+ *        周期性重发 Retreat 维持 150 RT 周期窗口, 失联由 RT 自动撤销; 详见方法注释。
  *
  *  设计要点:
  *    - 单后台线程 (模仿 rpc_event_server 先例), UA_Server_run_iterate 驱动
@@ -166,6 +168,19 @@ typedef enum {
     /* ---- 参考点 (2026-12-03): 快照 v7 镜像 ---- */
     OV_HOME_REFERENCED_MASK, /* UInt32: bit i = 轴 i G53 已建立参考 (全轴建立 = 可跑程序) */
     OV_AXIS_REFERENCED,      /* 每轴 Boolean: 该轴 G53 已建立 (0 = 只允许点动/手轮) */
+    /* ---- 越程保护 (2026-12-04): CNC.Safety 状态 + CNC.Limit 诊断 ---- */
+    OV_SAFETY_OT_LOCKED,     /* Boolean: 越程锁定 (运动被锁, 需复位 + 退限) */
+    OV_SAFETY_OT_BRAKING,    /* Boolean: 组制动进行中 (退限须等其结束) */
+    OV_SAFETY_OT_RETREATING, /* Boolean: 退限进行中 (制动中或退限命令活动) */
+    OV_LIMIT_DIAG,           /* String[]: 逐 轴×方向 限位映射诊断行 (见 build_limit_diag) */
+    /* ---- 2026-12-05: 警告/保护动作面 (severity >= WARN, 含手轮软限位钳位 0x0049/0x004F、
+     *      闸门减速停 0x0048、点动被拒 0x0056 等) — Alarm.List 只收 >= ALARM, 这些看不到 ---- */
+    OV_WARN_COUNT,           /* Int32: 当前警告条数 */
+    OV_WARN_LIST,            /* String[]: 每行 "code|severity|source|text" (同 Alarm.List 契约) */
+    /* ---- 2026-12-05: 退限拒绝原因 (OT_RETREAT_*, 见 inc/overtravel.h) ----
+     * Retreat 方法的出参固定为 Boolean (add_method 硬编码), 原因码走独立变量节点,
+     * 上位机在调用失败后读它给出可操作提示 (如"开关已释放 → 请直接复位")。 */
+    OV_OT_LAST_REASON,       /* Int32: 最近一次退限请求的原因码 (0=受理) */
     OV_KIND_COUNT
 } OpcVarKind;
 
@@ -212,7 +227,10 @@ typedef enum {
     OM_MPG_CONFIG,
     /* ---- 参考点 (2026-12-03): CNC.Home.SetReference (Int32 out = SMC_SetReference 返回码;
      *      改档案 + 重定义 G53 → 走 config_cb 写保护) ---- */
-    OM_HOME_SET_REFERENCE
+    OM_HOME_SET_REFERENCE,
+    /* ---- 越程退限 (2026-12-04): CNC.Overtravel.Retreat/Stop (Boolean out, 心跳语义) ---- */
+    OM_OVERTRAVEL_RETREAT,
+    OM_OVERTRAVEL_STOP
 } OpcMethodKind;
 
 /* P3: 配置写保护 (server 级开关, 仿 Fanuc PWE 参数写使能)。
@@ -229,7 +247,7 @@ typedef struct {
  * P3 扩容: config 面 +53 变量 (9×5 轴 + 8 全局) + 6 方法 → var 192 / mtd 32
  * 2026-11-27 扩容: var 256 / mtd 64 — 契约 §28.1: 池满时节点被静默丢弃, 加节点前必须先扩
  * (此前 192 格约用 142; 本次加 Safety.ServoOk + 每轴 StatusWord/DriveAlarmCode 共 11 格) */
-static OpcNodeCtx g_var_ctx_pool[256];
+static OpcNodeCtx g_var_ctx_pool[288];
 static int        g_var_ctx_n;
 static OpcNodeCtx g_mtd_ctx_pool[64];
 static int        g_mtd_ctx_n;
@@ -361,6 +379,30 @@ static char     g_alarm_cache[OPCUA_ALARM_MAX + 4*AXIS_NUM][224];
 static int      g_alarm_cache_n;
 static uint64_t g_alarm_cache_seq;
 
+/* @Context: Non-RealTime Background Thread (OPC UA server)
+ * @Safe: 原子读 + 直接读 RT 单写者字段 (best-effort, 撕裂仅影响一帧判定)。
+ * 机器当前是否"健康且空闲": 无系统报警 / 无轴故障锁存 / 无总线故障 / 无越程锁存 /
+ * 无进行中的 MPG 保护动作 (追目标规划器活动 或 软限位钳位锁存) / 无程序运行。
+ *
+ * 用途 (2026-12-05): Alarm.List / WarnList 是"当前"视图, 但由事件窗口构造, 清空只认
+ *   0x0041; 而 0x0041 仅由 RT 在**系统报警复位**路径推送 (ecat_core.c),
+ *   SMC_ClearAlarm 只在 alarm||overtravel_locked() 时才提交 api_alarm_reset。
+ *   → 仅轴故障锁存 (无系统报警) 的场景复位后不推 0x0041, 事件窗口里的旧条目永久残留,
+ *   HMI 表现为"复位完成但列表不清"。健康空闲时把两张表判空 = 语义正确 (没有当前问题
+ *   就不该有行), 且不会隐藏正在进行的保护动作 (钳位/规划器活动时本函数返回 0)。 */
+static int machine_healthy_idle(void)
+{
+    if (atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) != 0) return 0;
+    uint32_t cfg = atomic_load_explicit(&g_servo_config_mask, memory_order_acquire);
+    uint32_t lt  = atomic_load_explicit(&g_servo_latched_mask, memory_order_acquire);
+    if (lt & cfg) return 0;
+    if (atomic_load_explicit(&g_servo_bus_fault, memory_order_acquire) != 0) return 0;
+    if (overtravel_locked()) return 0;
+    if (g_interpolator.mpg_active || g_interpolator.mpg_clamp_latched) return 0;
+    if (g_parser_ctrl.is_running) return 0;
+    return 1;
+}
+
 /* @Context: Non-RealTime Background Thread
  * @Safe: EventLogger 多读者安全。扫最近 OPCUA_ALARM_SCAN_WIN 条事件,
  *        收集 severity>=ALARM 的最后 OPCUA_ALARM_MAX 条, 格式
@@ -369,6 +411,12 @@ static uint64_t g_alarm_cache_seq;
 static int build_event_alarm_list(void)
 {
     uint64_t wseq = EventLogger_GetWriteSeq();
+    /* 实时状态门控 (2026-12-05): 健康空闲 → 当前无报警, 事件窗口里的旧条目一律不上表 */
+    if (machine_healthy_idle()) {
+        g_alarm_cache_n   = 0;
+        g_alarm_cache_seq = wseq;
+        return 0;
+    }
     if (wseq == g_alarm_cache_seq)
         return g_alarm_cache_n;
 
@@ -386,7 +434,8 @@ static int build_event_alarm_list(void)
              * 扫描为旧→新单向, 遇清除标记即清空已收集条目 — 更早的 ALARM
              * 事件视为历史, 不再上 Alarm.List。否则复位后列表残留最近
              * 256 条窗口内的旧报警, HMI 上表现为"报警永不消失"。 */
-            if (ev[i].source == SOURCE_MANUAL && ev[i].code == 0x0041) {
+            if (ev[i].source == SOURCE_MANUAL
+                && (ev[i].code == 0x0041 || ev[i].code == 0x0042)) {
                 g_alarm_cache_n = 0;
                 continue;
             }
@@ -409,6 +458,63 @@ static int build_event_alarm_list(void)
         from = next;
     }
     return g_alarm_cache_n;
+}
+
+/* ---- 警告/保护动作面 (2026-12-05) ----
+ * 与 build_event_alarm_list 同语义 (最近 OPCUA_ALARM_SCAN_WIN 条窗口 / 遇 0x0041 清空 /
+ * 最多 OPCUA_ALARM_MAX 条滚动), 唯一差别是 severity 门槛降到 SEVERITY_WARN:
+ * 手轮软限位钳位 0x0049/0x004F、闸门减速停 0x0048、点动被拒 0x0056、回零目标越限
+ * 等"保护动作"此前只推 WARN, 进不了 Alarm.List, HMI 完全看不到。
+ * 刻意与报警路径分开实现 (各自独立缓存), 不改动已验证的 Alarm.List 行为。 */
+static char     g_warn_cache[OPCUA_ALARM_MAX][224];
+static int      g_warn_cache_n;
+static uint64_t g_warn_cache_seq;
+
+/* @Context: Non-RealTime Background Thread (OPC UA server)
+ * @Safe: EventLogger 多读者安全。
+ * @return 缓存内警告条数 (0=无) */
+static int build_warn_list(void)
+{
+    uint64_t wseq = EventLogger_GetWriteSeq();
+    /* 注意 (2026-12-05): 警告面**不做**实时状态门控 — 手轮顶到软限位后目标落定,
+     * mpg_active / mpg_clamp_latched 归零, 门控会把刚发生的保护动作立刻清掉
+     * (表现为"不点复位也自动刷新")。警告面语义 = 最近保护动作记录, 保留到
+     * 复位标记 (0x0041 / 0x0042) 或 8 条滚动淘汰。 */
+    if (wseq == g_warn_cache_seq) return g_warn_cache_n;
+
+    g_warn_cache_n   = 0;
+    g_warn_cache_seq = wseq;
+
+    uint64_t from = (wseq > OPCUA_ALARM_SCAN_WIN) ? (wseq - OPCUA_ALARM_SCAN_WIN) : 0;
+    SmcEvent_t ev[EVENT_READ_MAX];
+    while (from < wseq) {
+        uint64_t next = 0;
+        int got = EventLogger_ReadSince(from, ev, EVENT_READ_MAX, &next);
+        if (got <= 0) break;
+        for (int i = 0; i < got; i++) {
+            /* 0x0041 = RT 确认报警已清除 / 0x0042 = UI 复位请求 (非 RT 标记):
+             * 清空更早条目 (视图 = "当前") */
+            if (ev[i].source == SOURCE_MANUAL
+                && (ev[i].code == 0x0041 || ev[i].code == 0x0042)) {
+                g_warn_cache_n = 0;
+                continue;
+            }
+            if (ev[i].severity < SEVERITY_WARN) continue;
+            if (g_warn_cache_n == OPCUA_ALARM_MAX) {
+                memmove(g_warn_cache[0], g_warn_cache[1],
+                        sizeof(g_warn_cache[0]) * (OPCUA_ALARM_MAX - 1));
+                g_warn_cache_n--;
+            }
+            snprintf(g_warn_cache[g_warn_cache_n], sizeof(g_warn_cache[0]),
+                     "%u|%u|%u|%s",
+                     (unsigned)ev[i].code, (unsigned)ev[i].severity,
+                     (unsigned)ev[i].source, ev[i].message);
+            g_warn_cache_n++;
+        }
+        if (next <= from) break;
+        from = next;
+    }
+    return g_warn_cache_n;
 }
 
 // @Context: Non-RealTime Background Thread (OPC UA server).
@@ -440,6 +546,58 @@ static int build_alarm_list(void)
                          SEVERITY_ALARM, SOURCE_DRIVE, axis, sign,
                          state & OT_INVALID ? "输入未知，运动已锁定" : "输入已恢复，报警仍锁存");
             }
+        }
+    }
+    return n;
+}
+
+/* 限位诊断行缓存: 每个已配置拓扑的 轴×方向 一行 (条数随拓扑固定, 客户端可据此判稳) */
+static char g_limit_diag_cache[2 * AXIS_NUM][128];
+
+/* @Context: Non-RealTime Background Thread (OPC UA server)
+ * @Safe: SMC_QueryLimitDiag 走 Non-RT 诊断路径 (GL10 快照 / 伺服 0x60FD 样本);
+ *        limit_map_runtime() 初始化后只读; overtravel_alarm_state 为单次原子读。
+ * 行格式: "<轴><+|->|<state>|<slave>|<input>|<level>|<raw>|<stop_distance>|<alarm>"
+ *   state  = 0 未配置 / 1 未知 / 2 正常 / 3 触发 (LimitResult_t)
+ *   input  = di1..di4 / nl / pl / gl10_chN ("-" = 未配置)
+ *   level  = high / low / func (nl·pl 功能位不反相) / "-"
+ *   raw    = 来源站输入字原值 (8 位十六进制)
+ *   alarm  = overtravel_alarm_state 位图 (十六进制; 1=已触发 2=输入失效 4=仍有效
+ *            8=输入未知 16=制动中 32=可退限)
+ * @return 行数 (0 = 诊断读取失败) */
+static int build_limit_diag(void)
+{
+    static const char *inp_names[] = { "-", "di1", "di2", "di3", "di4", "nl", "pl" };
+    SmcLimitDiagEntry_t e[2 * AXIS_NUM];
+    if (SMC_QueryLimitDiag(e) != 0) return 0;
+    /* limit_map_eval 形参退化为行指针 (*)[2]; runtime 表返回 (*)[AXIS_NUM][2]
+     * 指向同一平铺块, 此处对齐类型 (与 smc_api.c SMC_QueryLimitDiag 同款) */
+    const LimitSrcCfg_t (*cfg)[2] = (const LimitSrcCfg_t (*)[2])limit_map_runtime();
+    int n = 0;
+    for (int i = 0; i < AXIS_NUM; ++i) {
+        if (!g_axis[i].slave_count) continue;
+        char axis = g_axis[i].axis_name[0];
+        if (axis < 'A' || axis > 'Z') continue;
+        for (int d = 0; d < 2; ++d) {
+            const LimitSrcCfg_t *c = &cfg[i][d];
+            const SmcLimitDiagEntry_t *x = &e[i * 2 + d];
+            char iname[16];
+            if (!c->configured)
+                snprintf(iname, sizeof(iname), "-");
+            else if (limit_is_gl10(c->input))
+                snprintf(iname, sizeof(iname), "gl10_ch%d", c->input - LMIN_GL10_CH1 + 1);
+            else
+                snprintf(iname, sizeof(iname), "%s",
+                         (c->input >= 1 && c->input <= 6) ? inp_names[c->input] : "?");
+            const char *level = !c->configured ? "-"
+                              : (c->input == LMIN_NL || c->input == LMIN_PL) ? "func"
+                              : (c->active_high ? "high" : "low");
+            snprintf(g_limit_diag_cache[n++], sizeof(g_limit_diag_cache[0]),
+                     "%c%c|%u|%d|%s|%s|%08x|%g|%x",
+                     axis, d ? '-' : '+', (unsigned)x->result,
+                     c->configured ? c->slave : 0, iname, level,
+                     (unsigned)x->raw_word, c->stop_distance,
+                     overtravel_alarm_state(i, d));
         }
     }
     return n;
@@ -678,6 +836,34 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
         break;
     }
 
+    case OV_WARN_COUNT: {
+        UA_Int32 v = (UA_Int32)build_warn_list();
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        break;
+    }
+    case OV_OT_LAST_REASON: {
+        /* 退限拒绝原因码 (OT_RETREAT_*): 0=受理; 上位机失败后读它给可操作提示 */
+        UA_Int32 v = (UA_Int32)overtravel_last_retreat_reason();
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        break;
+    }
+    case OV_WARN_LIST: {
+        int n = build_warn_list();
+        if (n > 0) {
+            UA_String arr[OPCUA_ALARM_MAX];
+            for (int i = 0; i < n; i++)
+                arr[i] = UA_STRING(g_warn_cache[i]);
+            sc = UA_Variant_setArrayCopy(&value->value, arr, (size_t)n,
+                                         &UA_TYPES[UA_TYPES_STRING]);
+        } else {
+            /* 同 Alarm.List: 0 长度带 type 哨兵数组 (空 variant 会被 open62541 拒) */
+            UA_Variant_setArray(&value->value, UA_EMPTY_ARRAY_SENTINEL, 0,
+                                &UA_TYPES[UA_TYPES_STRING]);
+            sc = UA_STATUSCODE_GOOD;
+        }
+        break;
+    }
+
     case OV_ACTUAL_SPEED: {
         /* 契约单位 mm/min = snapshot mm/s × 60 */
         UA_Double v = snap.v_current_mm_s * 60.0;
@@ -750,6 +936,40 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
                         && snap.servo_ready_mask == snap.servo_config_mask
                         && snap.bus_fault == 0);
         sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+
+    /* ---- 越程保护 (2026-12-04): 三个状态量直读 overtravel_* 原子字, 不经快照
+     * (锁存/制动/退限是 RT 单写者的即时状态, 上位机据此决定何时复位/退限/停)。 ---- */
+    case OV_SAFETY_OT_LOCKED: {
+        UA_Boolean v = (UA_Boolean)(overtravel_locked() != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_SAFETY_OT_BRAKING: {
+        UA_Boolean v = (UA_Boolean)(overtravel_braking() != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_SAFETY_OT_RETREATING: {
+        UA_Boolean v = (UA_Boolean)(overtravel_moving() != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_LIMIT_DIAG: {
+        int n = build_limit_diag();
+        if (n > 0) {
+            UA_String arr[2 * AXIS_NUM];
+            for (int i = 0; i < n; i++)
+                arr[i] = UA_STRING(g_limit_diag_cache[i]);
+            sc = UA_Variant_setArrayCopy(&value->value, arr, (size_t)n,
+                                         &UA_TYPES[UA_TYPES_STRING]);
+        } else {
+            /* 同 Alarm.List: 带 type 的 0 长度 String 数组哨兵 (valueRank=-2) */
+            UA_Variant_setArray(&value->value, UA_EMPTY_ARRAY_SENTINEL, 0,
+                                &UA_TYPES[UA_TYPES_STRING]);
+            sc = UA_STATUSCODE_GOOD;
+        }
         break;
     }
 
@@ -1370,6 +1590,39 @@ opcua_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
                                    *(UA_Double *)input[2].data) == 0);
         break;
     }
+
+    case OM_OVERTRAVEL_RETREAT: {
+        /* 越程退限 (方案 B, 2026-12-04): in: String axis, Int32 dir(±1), Double speed。
+         * 心跳语义: 每次调用都重新武装 hold_ticks (150 RT 周期) + 幂等续期
+         * (overtravel_retreat 对同参数重复调用返回 0)。上位机须周期性重发 (建议 100ms),
+         * 失联即由 RT 自动撤销; 主动停止调 CNC.Overtravel.Stop。
+         * dir = 运动方向 (X+ 压住 → -1); speed 钳到 max_speed*5% 与 10 的较小值。
+         * 前置: 已 System.Reset (放开 retreat_allowed) 且开关仍有效、制动已结束。 */
+        if (inputSize != 3 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_STRING]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_INT32]) ||
+            !UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_DOUBLE]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        {
+            UA_String *s = (UA_String *)input[0].data;
+            if (s && s->length > 0 && s->data)
+                axis_letter = (char)toupper((unsigned char)((char *)s->data)[0]);
+            jog_dir   = *(UA_Int32 *)input[1].data;
+            jog_speed = *(UA_Double *)input[2].data;
+        }
+        int idx = (axis_letter >= 'A' && axis_letter <= 'Z')
+                  ? g_axis_map[axis_letter - 'A'] : -1;
+        if (idx < 0 || idx >= AXIS_NUM || !g_axis[idx].slave_count) { ok = false; break; }
+        overtravel_console_hold(1);          /* 武装 150 周期心跳 (幂等) */
+        ok = (overtravel_retreat(idx, (int)jog_dir, jog_speed) == 0);
+        break;
+    }
+
+    case OM_OVERTRAVEL_STOP:
+        /* 停止退限: 撤销命令字 (RT 下一周期生效); 无命令时幂等, 恒成功。 */
+        overtravel_stop_retreat();
+        ok = true;
+        break;
     }
 
     return UA_Variant_setScalarCopy(output, &ok, &UA_TYPES[UA_TYPES_BOOLEAN]);
@@ -2208,6 +2461,9 @@ static void build_address_space(UA_Server *s)
      * (一维数组) 且无 attr.value 初值的 DataSource 节点 (BadTypeMismatch)。
      * -2 是规范合法的宽松声明, 客户端按值类型 (String[]) 解析, 不受影响。 */
     add_var(s, "Alarm.List",  ns_alarm, "List",  &UA_TYPES[UA_TYPES_STRING].typeId, OV_ALARM_LIST,  -1, false, -2);
+    /* 2026-12-05: 警告/保护动作面 (severity >= WARN) — 手轮软限位钳位、闸门减速停等 */
+    add_var(s, "Alarm.WarnCount", ns_alarm, "WarnCount", &UA_TYPES[UA_TYPES_INT32].typeId, OV_WARN_COUNT, -1, false, -1);
+    add_var(s, "Alarm.WarnList",  ns_alarm, "WarnList",  &UA_TYPES[UA_TYPES_STRING].typeId, OV_WARN_LIST, -1, false, -2);
 
     /* ---- System / Home / Jog 对象 ---- */
     UA_NodeId ns_system = add_obj(s, "CNC.System", ns_cnc,
@@ -2330,6 +2586,42 @@ static void build_address_space(UA_Server *s)
                 UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), "Safety");
         add_var(s, "Safety.ServoOk", ns_safety, "ServoOk",
                 &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_SAFETY_SERVO_OK, -1, false, -1);
+        /* 越程保护三态 (2026-12-04): 上位机据此决定何时复位 / 可否退限 / 是否已停。
+         * 与 Alarm.List 的 0x6000/0x6100 行互补 — 那里给可读阶段文字, 这里给布尔量。 */
+        add_var(s, "Safety.OvertravelLocked", ns_safety, "OvertravelLocked",
+                &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_SAFETY_OT_LOCKED, -1, false, -1);
+        add_var(s, "Safety.OvertravelBraking", ns_safety, "OvertravelBraking",
+                &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_SAFETY_OT_BRAKING, -1, false, -1);
+        add_var(s, "Safety.OvertravelRetreating", ns_safety, "OvertravelRetreating",
+                &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_SAFETY_OT_RETREATING, -1, false, -1);
+    }
+
+    /* ---- Overtravel 对象 (2026-12-04): 退限方法 (心跳语义, 方案 B) ---- */
+    {
+        UA_NodeId ns_ot = add_obj(s, "CNC.Overtravel", ns_cnc,
+                UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), "Overtravel");
+        UA_Argument in[3] = {
+            arg_in_string("axis",  "axis letter"),
+            arg_in_int32("dir",    "motion direction +1/-1 (retreat away from the active switch)"),
+            arg_in_double("speed", "axis units/s (clamped to max_speed*5% and 10)"),
+        };
+        add_method(s, "Overtravel.Retreat", ns_ot, "Retreat",
+                   "retreat from an active hard limit; call repeatedly as heartbeat",
+                   OM_OVERTRAVEL_RETREAT, in, 3);
+        add_method(s, "Overtravel.Stop", ns_ot, "Stop",
+                   "stop retreat", OM_OVERTRAVEL_STOP, NULL, 0);
+        /* 2026-12-05: 退限拒绝原因码 (方法出参固定 Boolean, 原因走变量节点) */
+        add_var(s, "Overtravel.LastRetreatReason", ns_ot, "LastRetreatReason",
+                &UA_TYPES[UA_TYPES_INT32].typeId, OV_OT_LAST_REASON, -1, false, -1);
+    }
+
+    /* ---- Limit 对象 (2026-12-04): 限位映射静态诊断 (未触发时也能核对配置与输入有效性) ---- */
+    {
+        UA_NodeId ns_limit = add_obj(s, "CNC.Limit", ns_cnc,
+                UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), "Limit");
+        /* valueRank=-2 (Any): 同 Alarm.List — DataSource 数组节点静态 typecheck 需宽松声明 */
+        add_var(s, "Limit.Diag", ns_limit, "Diag", &UA_TYPES[UA_TYPES_STRING].typeId,
+                OV_LIMIT_DIAG, -1, false, -2);
     }
 }
 

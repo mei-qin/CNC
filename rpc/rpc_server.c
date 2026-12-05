@@ -6,7 +6,7 @@
  *        随后进入 TCP RPC 监听循环, 接受 MoveControl 的远程控制。
  *
  *  运行: sudo ./rpc_server <eth_iface|sim>
- *        - eth_iface: 真实 EtherCAT 网卡 (如 enp7s0)
+ *        - eth_iface: 真实 EtherCAT 网卡 (如 enp6s0)
  *        - sim:       纯软件仿真 (无硬件)
  *
  *  线程安全: rpc_server 自身是非实时线程, 通过 smc_api.h 与
@@ -51,6 +51,8 @@
 #include "periph_ai.h"         /* P1.5-1: AI 通道 (0x007C/0x007D + init) */
 #include "plc_trace.h"         /* P1.5-3: Trace (0x007F-0x0081) */
 #include "mpg.h"               /* MPG 手轮: mpg_shared_init + 档案 [mpg] 应用 */
+#include "mpg_usb.h"           /* M2: USB 物理手轮 hidraw 设备层 */
+#include "mpg_trace.h"         /* M2: 实机 MPG 轨迹 CSV 采样器 (MPG_TRACE=1 启用) */
 
 #define SMC_RPC_PORT      9527
 #define SMC_RPC_BACKLOG   8
@@ -1719,6 +1721,23 @@ static int kernel_init(const char *iface)
         mpg_commit(&s);
     }
 
+    /* 6.7 M2 (2026-12-04): USB 物理手轮。本路径无实机档案 → 用环境变量门控
+     *     (实机联调走 kernel_init_hw 的 [mpg] usb_enable=1)。
+     *     非实时线程, 只经 mpg_read_current/mpg_commit 写 g_mpg_shared。 */
+    {
+        const char *usb = getenv("MPG_USB_ENABLE");
+        if (usb && atoi(usb) == 1) {
+            if (mpg_usb_start() != 0)
+                printf("[rpc] MPG USB: 线程启动失败 (手轮不可用, 虚拟注入不受影响)\n");
+        }
+        /* M2 (2026-12-05): MPG 轨迹 CSV (排障用, 非实时只读采样) */
+        const char *tr = getenv("MPG_TRACE");
+        if (tr && atoi(tr) == 1) {
+            if (mpg_trace_start(0) != 0)
+                printf("[rpc] MPG TRACE: 启动失败 (不影响内核)\n");
+        }
+    }
+
     /* 7. 启动 EtherCAT / 仿真内核 */
     if (SMC_InitAndStart(iface) != 0) {
         fprintf(stderr, "[rpc] 内核启动失败\n");
@@ -1738,8 +1757,8 @@ static int kernel_init(const char *iface)
 
 /* =====================================================================
  * main — rpc_server 的唯一入口
- *   $ sudo ./rpc_server enp7s0            (实机, sim 默认参数)
- *   $ sudo ./rpc_server enp7s0 hw         (实机, 实机参数 profile)
+ *   $ sudo ./rpc_server enp6s0            (实机, sim 默认参数)
+ *   $ sudo ./rpc_server enp6s0 hw         (实机, 实机参数 profile)
  *   $ sudo ./rpc_server sim               (纯软件仿真)
  *   $ sudo ./rpc_server sim hw            (仿真运动 + 实机参数联调)
  * ================================================================== */
@@ -1759,8 +1778,8 @@ int main(int argc, char *argv[])
         printf("      %s --gl10-diag IFACE     (GL10 static input commissioning)\n", argv[0]);
         printf("用法: sudo %s <EtherCAT网卡名|sim> [hw]\n", argv[0]);
         printf("      sudo %s sim                 (纯软件仿真, 无硬件)\n", argv[0]);
-        printf("      sudo %s enp7s0              (实机, sim 默认参数, 调试用)\n", argv[0]);
-        printf("      sudo %s enp7s0 hw           (实机, 实机参数 profile, 上机用)\n", argv[0]);
+        printf("      sudo %s enp6s0              (实机, sim 默认参数, 调试用)\n", argv[0]);
+        printf("      sudo %s enp6s0 hw           (实机, 实机参数 profile, 上机用)\n", argv[0]);
         return 1;
     }
 

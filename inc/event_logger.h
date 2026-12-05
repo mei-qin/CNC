@@ -65,6 +65,8 @@ extern "C" {
 
 /* ---- event code 规范 (按 source 分段) ----
  * DRIVE=4:   0x0001 sync err / 0x0002 SW_ERROR / 0x0003 follow err hard / 0x0004 follow err warn
+ *            (0x0003/0x0004 自 2026-12-05 起为边沿锁存: 持续超差期间只推一条, 误差回落重新武装;
+ *             message 带轴名 "(axis X)", value=驱动器 0x60F4 峰值脉冲数)
  *            0x000E 使能超时锁存 / 0x000F 伺服故障锁存 (2026-11-27 逐轴使能)
  *            0x0050 EtherCAT wkc 丢失 (总线故障锁存) / 0x0051 总线取证 (逐站) / 0x0052 总线恢复
  *            0x0053 伺服故障文字诊断 (WARN; 该轴锁存后 ALARM) / 0x0054 故障复位后重新使能
@@ -93,6 +95,8 @@ extern "C" {
  * MANUAL=6:  0x0040 ClearAlarm req / 0x0041 alarm cleared (RT confirmed)
  *            0x0046 运动请求因伺服未就绪被拒 (JOG / 回零 / 程序启动, 2026-11-27)
  *            0x0044 safe_lift config rejected (over soft limit)
+ *            0x0041 alarm cleared (RT 确认) / 0x0042 报警·警告列表清空标记 (UI 复位请求,
+ *                    非 RT 确认; 2026-12-05 — 仅轴故障锁存的复位不推 0x0041, 由它兜底)
  *            0x0047 MPG 手轮运动开始 (INFO, value=轴 idx, 2026-12-02)
  *            0x0048 MPG 闸门受控减速停 (WARN, value=原因码:
  *                    1 feedhold / 2 伺服未就绪 / 3 模式冲突 (homing|SafeLift|程序|

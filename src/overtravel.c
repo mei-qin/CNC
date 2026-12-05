@@ -30,6 +30,9 @@ static double stop_cycles[AXIS_NUM];   /* cycles to stop from 1 unit/cycle at th
 static _Atomic unsigned int sim_words[PS_ECAT_TOPO_MAX];
 static atomic_uint latched, retreat_allowed;
 static atomic_int braking, retreat_command;
+/* Reason code of the latest retreat attempt (OT_RETREAT_*), published to the HMI as
+ * CNC.Overtravel.LastRetreatReason. Written only by overtravel_retreat_ex (non-RT). */
+static atomic_int g_last_retreat_reason = OT_RETREAT_OK;
 /* Console process only. RPC has its own stop command. Once expired a
  * delayed keyboard repeat must never restart the command. */
 static atomic_int hold_ticks = -1;
@@ -462,25 +465,60 @@ void overtravel_rt_reset(void)
 
 // @Context: Non-RealTime Background Thread
 // @Thread-Safety: the retreat request is one atomic word, rechecked by RT every cycle.
-int overtravel_retreat(int axis, int direction, double speed)
+int overtravel_retreat_ex(int axis, int direction, double speed, int *reason)
 {
-    if (axis < 0 || axis >= AXIS_NUM) return -1;
-    if ((direction != -1 && direction != 1) || axis_needs_reference(&g_axis[axis]) ||
-        !overtravel_locked() || !g_all_axis_op_ready) return -1;
+    int why = OT_RETREAT_OK;
+    if (axis < 0 || axis >= AXIS_NUM) { why = OT_RETREAT_BAD_AXIS; goto reject; }
+    if (direction != -1 && direction != 1) { why = OT_RETREAT_BAD_DIR; goto reject; }
+    if (axis_needs_reference(&g_axis[axis])) { why = OT_RETREAT_NEED_REFERENCE; goto reject; }
+    if (!overtravel_locked()) { why = OT_RETREAT_NOT_LOCKED; goto reject; }
+    if (!g_all_axis_op_ready) { why = OT_RETREAT_SERVO_NOT_READY; goto reject; }
     unsigned from = 1u << (2*axis + (direction > 0));
     /* RT publishes the per-direction state: only the limit that is still active
      * may be retreated from. Once the switch is released the operator resets instead. */
-    if (!(overtravel_alarm_state(axis, direction > 0) & OT_ACTIVE) ||
-        atomic_load(&retreat_allowed) != from || atomic_load(&g_sys_alarm_state) ||
-        overtravel_braking() || !(speed > 0) || !isfinite(speed)) return -1;
+    if (!(overtravel_alarm_state(axis, direction > 0) & OT_ACTIVE)) {
+        why = OT_RETREAT_SWITCH_RELEASED; goto reject;
+    }
+    if (atomic_load(&retreat_allowed) != from) { why = OT_RETREAT_NOT_ALLOWED; goto reject; }
+    if (atomic_load(&g_sys_alarm_state)) { why = OT_RETREAT_SYS_ALARM; goto reject; }
+    if (overtravel_braking()) { why = OT_RETREAT_BRAKING; goto reject; }
+    if (!(speed > 0) || !isfinite(speed)) { why = OT_RETREAT_BAD_SPEED; goto reject; }
     double rate = g_axis[axis].max_speed*OT_RETREAT_FRAC;
     if (rate > OT_RETREAT_RATE_CAP) rate = OT_RETREAT_RATE_CAP;
     if (speed < rate) rate = speed;
     int micros = (int)(rate*1e6);
-    if (!micros) return -1;
+    if (!micros) { why = OT_RETREAT_BAD_SPEED; goto reject; }
     int idle = 0;
     int request = direction*((micros << 3) | (axis+1));
-    return atomic_compare_exchange_strong(&retreat_command, &idle, request) ? 0 : -1;
+    if (atomic_compare_exchange_strong(&retreat_command, &idle, request)) {
+        atomic_store(&g_last_retreat_reason, OT_RETREAT_OK);
+        if (reason) *reason = OT_RETREAT_OK;
+        return 0;
+    }
+    /* 幂等续期 (2026-12-04): 同一轴/方向/速度的重复请求 = 心跳, 不改命令字, 视为成功。
+     * 上位机 (OPC UA CNC.Overtravel.Retreat) 周期性重发以维持 hold_ticks, 失联即由 RT
+     * 在 150 周期后自动撤销。参数不同的并发请求仍拒绝, 不会篡改正在进行的退限。 */
+    if (atomic_load(&retreat_command) == request) {
+        atomic_store(&g_last_retreat_reason, OT_RETREAT_OK);
+        if (reason) *reason = OT_RETREAT_OK;
+        return 0;
+    }
+    why = OT_RETREAT_CONFLICT;
+
+reject:
+    atomic_store(&g_last_retreat_reason, why);
+    if (reason) *reason = why;
+    return -1;
+}
+
+int overtravel_retreat(int axis, int direction, double speed)
+{
+    return overtravel_retreat_ex(axis, direction, speed, NULL);
+}
+
+int overtravel_last_retreat_reason(void)
+{
+    return atomic_load(&g_last_retreat_reason);
 }
 
 void overtravel_stop_retreat(void) { atomic_store(&retreat_command, 0); }

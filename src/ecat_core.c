@@ -129,6 +129,41 @@ extern struct timespec ts;
 /************************ 实时线程环形日志 ************************/
 RtLog_t g_rt_log = {{0}, 0, 0};
 
+/* ---- 轴名消息表 (2026-12-05) ----
+ * RT 线程禁 sprintf/malloc, EventLogger_Push 的 message 必须是常量串或预分配缓冲;
+ * 轴名动态 (axis_name 首字符, 允许 "X1"/"X轴" 这类多字符名), 故用编译期常量表按字母索引。
+ * 覆盖 DRIVE 0x0003/0x0004 与 MANUAL 0x0048/0x0049/0x004F — 修复前这些 message 是固定串,
+ * 事件里完全没有轴信息, UI 报警/警告列表无法定位是哪一轴。 */
+#define FERR_HARD_MSG(c)      "follow err hard limit exceeded (axis " #c ")"
+#define FERR_WARN_MSG(c)      "follow err warn persistent (axis " #c ")"
+#define MPG_GATE_MSG(c)       "mpg ramp-stop (gate closed, axis " #c ")"
+#define MPG_CLAMP_POS_MSG(c)  "mpg target clamped at soft limit + (axis " #c ")"
+#define MPG_CLAMP_NEG_MSG(c)  "mpg target clamped at soft limit - (axis " #c ")"
+#define MPG_BLOCK_POS_MSG(c)  "mpg blocked: already outside soft limit + (axis " #c ")"
+#define MPG_BLOCK_NEG_MSG(c)  "mpg blocked: already outside soft limit - (axis " #c ")"
+#define AXIS_MSG_TABLE(M) { \
+    M(A), M(B), M(C), M(D), M(E), M(F), M(G), M(H), M(I), M(J), M(K), M(L), M(M), \
+    M(N), M(O), M(P), M(Q), M(R), M(S), M(T), M(U), M(V), M(W), M(X), M(Y), M(Z) }
+
+static const char *const k_ferr_hard_msg[26]     = AXIS_MSG_TABLE(FERR_HARD_MSG);
+static const char *const k_ferr_warn_msg[26]     = AXIS_MSG_TABLE(FERR_WARN_MSG);
+static const char *const k_mpg_gate_msg[26]      = AXIS_MSG_TABLE(MPG_GATE_MSG);
+static const char *const k_mpg_clamp_pos_msg[26] = AXIS_MSG_TABLE(MPG_CLAMP_POS_MSG);
+static const char *const k_mpg_clamp_neg_msg[26] = AXIS_MSG_TABLE(MPG_CLAMP_NEG_MSG);
+static const char *const k_mpg_block_pos_msg[26] = AXIS_MSG_TABLE(MPG_BLOCK_POS_MSG);
+static const char *const k_mpg_block_neg_msg[26] = AXIS_MSG_TABLE(MPG_BLOCK_NEG_MSG);
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 纯查表 + 两次字符比较, 无 sprintf / malloc / 阻塞 / MATH.H。
+ * axis_name 为空或首字符非字母 → 返回无轴名的兜底常量串。 */
+static inline const char *axis_msg(const char *const tbl[26], const char *axis_name)
+{
+    char c = (axis_name != NULL) ? axis_name[0] : '\0';
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c >= 'A' && c <= 'Z') return tbl[c - 'A'];
+    return "axis name unavailable";
+}
+
 static void rt_log(const char *fmt, ...)
 {
     int next = (g_rt_log.head + 1) % RT_LOG_BUF_SIZE;
@@ -489,14 +524,14 @@ static int rt_mpg_step(void)
                     if (!I->mpg_clamp_latched) {
                         I->mpg_clamp_latched = 1;
                         EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004F, jn,
-                                         "mpg blocked: already outside soft limit +");
+                                         axis_msg(k_mpg_block_pos_msg, g_axis[jn].axis_name));
                     }
                 } else {
                     I->mpg_target = axis_upper(&g_axis[jn]);
                     if (!I->mpg_clamp_latched) {
                         I->mpg_clamp_latched = 1;
                         EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
-                                         "mpg target clamped at soft limit +");
+                                         axis_msg(k_mpg_clamp_pos_msg, g_axis[jn].axis_name));
                     }
                 }
             } else if (I->mpg_target < axis_lower(&g_axis[jn])) {
@@ -505,14 +540,14 @@ static int rt_mpg_step(void)
                     if (!I->mpg_clamp_latched) {
                         I->mpg_clamp_latched = 1;
                         EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004F, jn,
-                                         "mpg blocked: already outside soft limit -");
+                                         axis_msg(k_mpg_block_neg_msg, g_axis[jn].axis_name));
                     }
                 } else {
                     I->mpg_target = axis_lower(&g_axis[jn]);
                     if (!I->mpg_clamp_latched) {
                         I->mpg_clamp_latched = 1;
                         EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0049, jn,
-                                         "mpg target clamped at soft limit -");
+                                         axis_msg(k_mpg_clamp_neg_msg, g_axis[jn].axis_name));
                     }
                 }
             } else {
@@ -543,7 +578,7 @@ static int rt_mpg_step(void)
         if (!I->mpg_gate_latched) {
             I->mpg_gate_latched = 1;
             EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x0048, gate,
-                             "mpg ramp-stop (gate closed)");
+                             axis_msg(k_mpg_gate_msg, g_axis[j].axis_name));
         }
         double pos = g_axis[j].current_cmd_pos;
         if (n == 0) {
@@ -2678,26 +2713,42 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                         && g_interpolator.homing_axis_idx == i
                         && g_interpolator.homing_method_in_use != 35) {
                         g_axis[i]._follow_err_timer = 0;
+                        /* 豁免窗口: 边沿锁存一并清零, 窗口结束后重新武装 */
+                        g_axis[i]._follow_err_warn_latched = 0;
+                        g_axis[i]._follow_err_hard_latched = 0;
                     } else {
                         int32_t abs_err=axis_peak_follow_error(i);
                         if(abs_err>FOLLOW_ERR_MAX_PULSE){
-                            rt_log("[跟随误差] %s 硬限超差 %d 脉冲",g_axis[i].axis_name,abs_err);
                             g_interpolator.is_moving = 0;
                             g_interpolator.is_waiting_mcode = 0;
                             atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
-                            EventLogger_Push(SEVERITY_ALARM, SOURCE_DRIVE, 0x0003, abs_err,
-                                             "follow err hard limit exceeded");
+                            /* 边沿锁存 (2026-12-05): 持续超差期间只推一条事件 + 一条 rt_log。
+                             * 修复前 1ms/条 冲刷 1024 事件环 (≈1s) 并把首因报警挤出,
+                             * rt_log 同样每周期刷屏。误差回落即重新武装。 */
+                            if(!g_axis[i]._follow_err_hard_latched){
+                                g_axis[i]._follow_err_hard_latched=1;
+                                g_axis[i]._follow_err_warn_latched=1;   /* 同源超差, 不再重复推警告 */
+                                rt_log("[跟随误差] %s 硬限超差 %d 脉冲",g_axis[i].axis_name,abs_err);
+                                EventLogger_Push(SEVERITY_ALARM, SOURCE_DRIVE, 0x0003, abs_err,
+                                                 axis_msg(k_ferr_hard_msg, g_axis[i].axis_name));
+                            }
                             rt_jog_abort_on_alarm();   /* F2: 报警同步中止 JOG */
                         }else if(abs_err>FOLLOW_ERR_WARN_PULSE){
                             g_axis[i]._follow_err_timer++;
+                            g_axis[i]._follow_err_hard_latched=0;   /* 已退出硬限带 → 硬限重新武装 */
                             if(g_axis[i]._follow_err_timer>=FOLLOW_ERR_WARN_TIME_MS){
-                                rt_log("[跟随误差] %s 警告持续 %dms",g_axis[i].axis_name,g_axis[i]._follow_err_timer);
                                 atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
-                                EventLogger_Push(SEVERITY_ALARM, SOURCE_DRIVE, 0x0004, abs_err,
-                                                 "follow err warn persistent");
+                                if(!g_axis[i]._follow_err_warn_latched){
+                                    g_axis[i]._follow_err_warn_latched=1;
+                                    rt_log("[跟随误差] %s 警告持续 %dms",g_axis[i].axis_name,g_axis[i]._follow_err_timer);
+                                    EventLogger_Push(SEVERITY_ALARM, SOURCE_DRIVE, 0x0004, abs_err,
+                                                     axis_msg(k_ferr_warn_msg, g_axis[i].axis_name));
+                                }
                             }
                         }else{
                             g_axis[i]._follow_err_timer=0;
+                            g_axis[i]._follow_err_warn_latched=0;
+                            g_axis[i]._follow_err_hard_latched=0;
                         }
                     }   /* F7 else (非回零窗口) 结束 */
 

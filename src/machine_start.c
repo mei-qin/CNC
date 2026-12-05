@@ -13,6 +13,8 @@
 #include "plc_core.h"
 #include "periph_ai.h"
 #include "mpg.h"
+#include "mpg_usb.h"        /* M2: USB 物理手轮 hidraw 设备层 */
+#include "mpg_trace.h"      /* M2: 实机 MPG 轨迹 CSV 采样器 (MPG_TRACE=1 启用) */
 #include "machine_start.h"
 #include "axis_ctrl.h"
 
@@ -215,7 +217,23 @@ int kernel_init_hw(const char *iface, int (*approve)(void))
     printf("[hw] MPG: enable=%d vel_mode=%d accel_fraction=%.2f scale_default=%.4f\n",
            hw->mpg_enable, hw->mpg_vel_mode, hw->mpg_accel_fraction,
            hw->mpg_scale_default_mm);
-    /* M2: hw->mpg_usb_enable=1 时由 mpg_usb.c 起 hidraw 轮询线程 (硬件到货后交付) */
+    /* M2 (2026-12-04): USB 物理手轮 hidraw 轮询线程 (档案 [mpg] usb_enable=1 启用)。
+     *     非实时线程, 只经 mpg_read_current/mpg_commit 写 g_mpg_shared;
+     *     启动失败不影响内核 (虚拟注入通道照常可用)。 */
+    if (hw->mpg_usb_enable) {
+        if (mpg_usb_start() != 0)
+            printf("[hw] MPG USB: 线程启动失败 (手轮不可用, 虚拟注入不受影响)\n");
+    } else {
+        printf("[hw] MPG USB: 未启用 (档案 [mpg] usb_enable=0)\n");
+    }
+    /* M2 (2026-12-05): 实机 MPG 轨迹 CSV (排障用, MPG_TRACE=1 启用; 非实时只读采样) */
+    {
+        const char *tr = getenv("MPG_TRACE");
+        if (tr && atoi(tr) == 1) {
+            if (mpg_trace_start(0) != 0)
+                printf("[hw] MPG TRACE: 启动失败 (不影响内核)\n");
+        }
+    }
 
     /* 11.6b P1.5-1 (2026-09-14): 外围 AI 通道 (默认未配置, count=0 跳过) */
     if (hw->periph_ai_count > 0 && hw->periph_ai_slave >= 0) {

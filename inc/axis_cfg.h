@@ -268,6 +268,10 @@ typedef struct {
     int _current_sync_timer;    // 同步误差计时器（ms），用于跟踪同步异常持续时间
 
     int32_t _follow_err_timer;  // 跟随误差警告持续时间计时器（ms）
+    // 跟随误差事件边沿锁存 (2026-12-05): 持续超差期间 0x0003/0x0004 只推一条,
+    // 防 1ms/条 冲刷 1024 事件环把首因报警挤出; 误差回落 (或进入回零豁免窗口) 即清零重新武装。
+    uint8_t _follow_err_warn_latched;   // 0x0004 警告事件已推 (持续期不再重复推)
+    uint8_t _follow_err_hard_latched;   // 0x0003 硬限事件已推 (持续期不再重复推)
 
     // ⑥ 逐轴伺服状态 (RT 单写者; 带 _req 的由 Non-RT 写, RT 读后清)
     int      servo_state;                               // ServoState_t

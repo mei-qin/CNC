@@ -1470,6 +1470,15 @@ int SMC_ClearAlarm(void) {
         return -1;
     }
 
+    /* 2026-12-05: 列表清空标记 — 用户点复位即作废此前的事件窗口条目
+     *   (OPC UA Alarm.List / WarnList 认 0x0041 与 0x0042)。
+     *   0x0041 只由 RT 在**系统报警复位完成**时推; 仅轴故障锁存 (无系统报警) 的复位
+     *   不走那条路径 → 旧条目永久残留, HMI 表现为"复位完成但列表不清"。
+     *   这里在受理复位时补一条非 RT 标记, 与 0x0041 语义互补 (请求已受理, 非 RT 确认)。
+     *   放在 parser 拒绝之后: 被拒的复位不清列表。 */
+    EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, 0x0042, 0,
+                     "alarm/warn list cleared by UI reset request");
+
     uint32_t cfg = atomic_load_explicit(&g_servo_config_mask, memory_order_acquire);
     uint32_t lt  = atomic_load_explicit(&g_servo_latched_mask, memory_order_acquire);
     int alarm = (atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) != 0);
