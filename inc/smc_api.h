@@ -537,15 +537,17 @@ int SMC_GetSafeLiftState(int *out_state, double *out_progress_mm);
 //   - method 1-19 (CiA402 硬件回零, 需 home switch): 非 sim 分支已有实现,
 //               但 SMC_ConfigHoming 配置层拒绝 (-3), 当前不可达
 //   - 默认 enabled=0: 未配置时 SMC_HomeAxis/HomeAll/HomeOrder 一律返回 -1。
-//     配置来源仅两条: (a) RPC 0x005B/0x005C; (b) 启动参数 "rpc_server <iface> hw"
-//     (kernel_init_hw 按机床参数档案逐轴配置)。无 "hw" 的 kernel_init 不配回零。
+//     配置来源: (a) RPC 0x005B/0x005C; (b) 启动参数 "rpc_server <iface> hw"
+//     (kernel_init_hw 按机床参数档案逐轴配置); (c) OPC UA CNC.Config.SetHoming /
+//     SetHomingOrder (2026-12-06, 契约 §18.2)。无 "hw" 的 kernel_init 不配回零。
 //   - 串行顺序默认 Z → X → Y → B → C, 可配置
 //   - 部分成功 all-or-nothing: HomeAll 第 N 轴失败回滚前 N-1 轴
 //   - 与 SafeLift/JOG 三功能互斥 (cycle 头检测)
 //   - 配置时机: init 阶段 (SMC_InitAndStart 之前) 或 parser 空闲期 (RPC 运行期),
 //     parser 运行中或轨迹未结束时拒绝修改
 
-// 配置单轴回零参数
+// 配置单轴回零参数 (整组重写: 会同时重置 creep_speed / home_switch_pdo_bit /
+// gantry_align_*, 供上电档案应用与 RPC 0x005B 使用; 运行期部分更新用 SMC_ConfigHomingParams)
 // axis_letter:   轴字母
 // method:        35 (当前唯一支持), 1-19 拒绝 (-3)
 // search_speed:  method 35 回零速度 mm/s (>0 固定速度; 0 = RT 用轴 max_speed)
@@ -568,6 +570,15 @@ int SMC_ConfigHomingAll(const char *order_letters);
 //   失败时进 alarm, 操作员手动介入 (不自动重试, 防掩盖硬件问题)
 // 返回: 0=ok, -1=参数非法/运行中, -2=未配置的轴
 int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init);
+
+// 2026-12-06: 运行期按字段更新单轴回零参数 (OPC UA CNC.Config.SetHoming)。
+// 只写与当前运行值不同的字段, 不碰 creep_speed / home_switch_pdo_bit / gantry_align_*
+// (上电时龙门预对中配置排在回零配置之后, 运行期整组重写会清掉双驱轴的预对中容差)。
+// 回零 / 点动 / 抬升 / 手轮进行中拒绝。
+// search_speed:  mm/s; 0 = 轴 max_speed; >0 时不得超过该轴 max_speed (m35 运动块不受其钳制)
+// 返回: 0=ok, -1=轴未配置/参数非法/运行中/回零进行中, -3=method 不支持
+int SMC_ConfigHomingParams(char axis_letter, int method, double search_speed,
+                           int direction, int timeout_ms);
 
 // 双驱使能与回零偏差检查。超差拒绝，普通回零不自动对中。
 // 档案上限与运行同步容差同时有效。timeout_ms 为旧接口兼容参数。
@@ -603,6 +614,15 @@ int SMC_CancelHoming(void);
 //   *out_progress_pct: 进度 0.0-1.0 (HomeAll 模式按轴数计算)
 // 返回: 0=ok, -1=未配置
 int SMC_GetHomingState(int *out_state, int *out_axis_idx, double *out_progress_pct);
+
+// 2026-12-06: 回零参数读回 (读运行值 g_homing_cfg; OPC UA 契约 §18.1 Home* 节点)。
+// 不需要的出参可传 NULL。返回: 0=ok, -1=轴未配置
+int SMC_GetHomingConfig(char axis_letter, int *enabled, int *method,
+                        double *search_speed_mm_s, int *direction, int *timeout_ms);
+
+// 2026-12-06: 回零顺序与上电自动回零开关读回。order_letters 至少 order_size 字节,
+// 未配置回零时输出空串。返回: 顺序中的轴数 (>=0), -1=参数非法或缓冲区不足
+int SMC_GetHomingAllConfig(char *order_letters, int order_size, int *auto_on_init);
 
 // =======================================================
 // 参考点 (2026-12-03) — 绝对式编码器轴的 G53 建立与门控

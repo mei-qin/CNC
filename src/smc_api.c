@@ -2148,7 +2148,7 @@ int SMC_ConfigHoming(char axis_letter, int method, double search_speed,
 
     printf("[SMC_API] ConfigHoming %s: method=%d, timeout=%d ms\n",
            g_axis[idx].axis_name, method, timeout_ms);
-    param_store_notify_homing(axis_letter, method, timeout_ms, direction);
+    param_store_notify_homing(axis_letter, method, search_speed, timeout_ms, direction);
     return 0;
 }
 
@@ -2213,14 +2213,23 @@ int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init)
         return -1;
     }
 
-    g_homing_cfg.order_count = 0;
-    for (int i = 0; order_letters[i] != '\0' && g_homing_cfg.order_count < AXIS_NUM; i++) {
+    /* 2026-12-06: 先校验全部轴字母再改运行值 — 此前遇到未知轴才返回, 那时 order_count
+     * 已清零, 运行时回零顺序被截断而档案未更新。超出 AXIS_NUM 的字母仍按原语义忽略。 */
+    int order_idx[AXIS_NUM];
+    int order_count = 0;
+    for (int i = 0; order_letters[i] != '\0' && order_count < AXIS_NUM; i++) {
         int idx = axis_lookup(order_letters[i]);
         if (idx < 0) {
             printf("[SMC_API] ConfigHomingAllEx 轴 '%c' 未配置\n",
                    toupper((unsigned char)order_letters[i]));
             return -2;
         }
+        order_idx[order_count++] = idx;
+    }
+
+    g_homing_cfg.order_count = 0;
+    for (int i = 0; i < order_count; i++) {
+        int idx = order_idx[i];
         // 默认每轴 method 35, timeout 10000, direction +1
         if (!g_homing_cfg.axis[idx].enabled) {
             HomingAxisCfg_t *cfg = &g_homing_cfg.axis[idx];
@@ -2243,6 +2252,120 @@ int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init)
            g_homing_cfg.order_count, auto_on_init);
     param_store_notify_homing_all(order_letters, auto_on_init);
     return 0;
+}
+
+// 2026-12-06: 运行期按字段更新单轴回零参数 (OPC UA CNC.Config.SetHoming, 契约 §18.2)。
+// 与 SMC_ConfigHoming 的区别: 只写与当前运行值不同的字段, 不碰 creep_speed /
+// home_switch_pdo_bit / gantry_align_*。上电时 SMC_ConfigGantryAlign 排在回零配置之后
+// (machine_start.c), 运行期整组重写会清掉双驱轴的预对中容差。
+// RT 的 m35 回零运动块直接读 search_speed_mm_s 且不受 max_speed 钳制, 故回零 (及点动 /
+// 抬升 / 手轮) 进行中拒绝, 固定速度不得超该轴 max_speed。
+// @Context: Non-RealTime Background Thread (OPC UA server / RPC handler)
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: 写 g_homing_cfg.axis[idx]; Non-RT 配置路径单写者, RT 只读这些字段。
+// 返回: 0=ok, -1=轴未配置/参数非法/运行中/回零进行中, -3=method 不支持
+int SMC_ConfigHomingParams(char axis_letter, int method, double search_speed,
+                           int direction, int timeout_ms)
+{
+    int idx = axis_lookup(axis_letter);
+    if (idx < 0) {
+        printf("[SMC_API] ConfigHomingParams 轴 '%c' 未配置\n",
+               toupper((unsigned char)axis_letter));
+        return -1;
+    }
+    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
+        printf("[SMC_API] ConfigHomingParams 系统运行中, 禁止修改\n");
+        return -1;
+    }
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigHomingParams 回零/点动/抬升/手轮进行中, 禁止修改\n");
+        return -1;
+    }
+    if (method != 35) {
+        printf("[SMC_API] ConfigHomingParams method=%d 不支持 (仅 35)\n", method);
+        return -3;
+    }
+    if (direction != 1 && direction != -1) {
+        printf("[SMC_API] ConfigHomingParams direction=%d 必须 +1 或 -1\n", direction);
+        return -1;
+    }
+    if (timeout_ms < 1000 || timeout_ms > 60000) {
+        printf("[SMC_API] ConfigHomingParams timeout_ms=%d 越界 [1000, 60000]\n", timeout_ms);
+        return -1;
+    }
+    if (!isfinite(search_speed) || search_speed < 0.0) {
+        printf("[SMC_API] ConfigHomingParams search_speed=%.2f 非法 (>=0, 0=轴 max_speed)\n",
+               search_speed);
+        return -1;
+    }
+    if (search_speed > 0.0 && search_speed > g_axis[idx].max_speed) {
+        printf("[SMC_API] ConfigHomingParams %s: search_speed=%.2f 超过轴最大速度 %.2f mm/s\n",
+               g_axis[idx].axis_name, search_speed, g_axis[idx].max_speed);
+        return -1;
+    }
+
+    HomingAxisCfg_t *cfg = &g_homing_cfg.axis[idx];
+    if (!cfg->enabled) {
+        /* 与 SMC_ConfigHomingAllEx 的未启用轴默认值一致; gantry_align_* 保持原值 */
+        cfg->method             = 35;
+        cfg->search_speed_mm_s  = 10.0;
+        cfg->creep_speed_mm_s   = 1.0;
+        cfg->direction          = 1;
+        cfg->timeout_ms         = 10000;
+        cfg->home_switch_pdo_bit = -1;
+    }
+    cfg->enabled = 1;
+    if (cfg->method != method)             cfg->method = method;
+    if (cfg->search_speed_mm_s != search_speed) cfg->search_speed_mm_s = search_speed;
+    if (cfg->direction != direction)       cfg->direction = direction;
+    if (cfg->timeout_ms != timeout_ms)     cfg->timeout_ms = timeout_ms;
+
+    printf("[SMC_API] ConfigHomingParams %s: method=%d v=%.2f mm/s dir=%d timeout=%d ms\n",
+           g_axis[idx].axis_name, method, search_speed, direction, timeout_ms);
+    param_store_notify_homing(axis_letter, method, search_speed, timeout_ms, direction);
+    return 0;
+}
+
+// 2026-12-06: 回零参数读回 (契约 §18.1 Home* 节点的数据源; 读运行值)。不需要的出参传 NULL。
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: 读 g_homing_cfg; 与 SMC_ConfigHoming* 同为 Non-RT 路径。
+// 返回: 0=ok, -1=轴未配置
+int SMC_GetHomingConfig(char axis_letter, int *enabled, int *method,
+                        double *search_speed_mm_s, int *direction, int *timeout_ms)
+{
+    int idx = axis_lookup(axis_letter);
+    if (idx < 0) return -1;
+    const HomingAxisCfg_t *cfg = &g_homing_cfg.axis[idx];
+    if (enabled)           *enabled = cfg->enabled;
+    if (method)            *method = cfg->method;
+    if (search_speed_mm_s) *search_speed_mm_s = cfg->search_speed_mm_s;
+    if (direction)         *direction = cfg->direction;
+    if (timeout_ms)        *timeout_ms = cfg->timeout_ms;
+    return 0;
+}
+
+// 2026-12-06: 回零顺序与上电自动回零开关读回 (契约 §18.1 HomingOrder / HomingAutoOnInit)。
+// order_letters 至少 order_size 字节; 未配置回零 (order_count==0) 时输出空串。
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: 读 g_homing_cfg; 与 SMC_ConfigHomingAllEx 同为 Non-RT 路径。
+// 返回: 顺序中的轴数 (>=0); -1=参数非法或缓冲区不足 (此时输出空串)
+int SMC_GetHomingAllConfig(char *order_letters, int order_size, int *auto_on_init)
+{
+    if (!order_letters || order_size <= 0) return -1;
+    order_letters[0] = '\0';
+    int n = g_homing_cfg.order_count;
+    if (n < 0) n = 0;
+    if (n > AXIS_NUM) n = AXIS_NUM;
+    if (order_size < n + 1) return -1;
+    for (int i = 0; i < n; i++) {
+        int idx = g_homing_cfg.order[i];
+        order_letters[i] = (idx >= 0 && idx < AXIS_NUM) ? g_axis[idx].axis_name[0] : '?';
+    }
+    order_letters[n] = '\0';
+    if (auto_on_init) *auto_on_init = g_homing_cfg.auto_on_init;
+    return n;
 }
 
 // 内部 helper: 互斥检查 (SafeLift / Homing / JOG / MPG 四者)

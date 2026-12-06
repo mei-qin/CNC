@@ -168,6 +168,36 @@ static int call_method_int32(UA_Client *c, const char *obj, const char *meth,
     return ok ? 0 : -1;
 }
 
+/* 契约 §18.2 (2026-12-06): CNC.Config.SetHoming / SetHomingOrder。
+ * 返回 0=拿到 Int32 出参 (业务码写 *out_rc), -1=传输失败/出参类型不对 */
+static int call_set_homing(UA_Client *c, const char *axis, int32_t method, double speed,
+                           int32_t dir, int32_t timeout, int32_t *out_rc)
+{
+    UA_Variant in[5];
+    UA_String ax = UA_STRING((char *)axis);
+    UA_Variant_setScalarCopy(&in[0], &ax, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalarCopy(&in[1], &method, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Variant_setScalarCopy(&in[2], &speed, &UA_TYPES[UA_TYPES_DOUBLE]);
+    UA_Variant_setScalarCopy(&in[3], &dir, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Variant_setScalarCopy(&in[4], &timeout, &UA_TYPES[UA_TYPES_INT32]);
+    int cok = call_method_int32(c, "CNC.Config", "CNC.Config.SetHoming", 5, in, out_rc);
+    for (int i = 0; i < 5; i++) UA_Variant_clear(&in[i]);
+    return cok;
+}
+
+static int call_set_homing_order(UA_Client *c, const char *order, int32_t auto_on,
+                                 int32_t *out_rc)
+{
+    UA_Variant in[2];
+    UA_String od = UA_STRING((char *)order);
+    UA_Variant_setScalarCopy(&in[0], &od, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalarCopy(&in[1], &auto_on, &UA_TYPES[UA_TYPES_INT32]);
+    int cok = call_method_int32(c, "CNC.Config", "CNC.Config.SetHomingOrder", 2, in, out_rc);
+    UA_Variant_clear(&in[0]);
+    UA_Variant_clear(&in[1]);
+    return cok;
+}
+
 /* §11 Laser: 带输入参 + Boolean 出参的方法调用。
  * 返回 0=调用成功且拿到 Boolean 出参 (业务值写 *out_val), -1=传输/类型失败 */
 static int call_method_bool_args(UA_Client *c, const char *obj, const char *meth,
@@ -763,6 +793,8 @@ int main(int argc, char *argv[])
      * 序列: 读变量 → 写保护拒收 (-2) → 解锁 → SetAxisDynamics 生效+回读
      * → SetSoftLimit → SetPulsePerUnit (待重启 2 / sim 落盘拒绝 -1)
      * → ProfileDirty → SaveProfile → 恢复写保护。
+     * 回零配置 (契约 §18, 2026-12-06): 读回节点 → 写保护 -2 → 解锁后写入/回读/负例 → 恢复。
+     * 落盘检查: rpc_server sim hw + SMC_MACHINE_PROFILE=测试档案 + OPCUA_PROBE_KEEP=1。
      * 前置: 等回零 (§9) 离开 RUNNING, 避免 SMC 静止闸门误拒。 */
     {
         /* 10-0. 等待回零静止 (上限 5s; IDLE/DONE/FAULT 均可) */
@@ -791,6 +823,27 @@ int main(int argc, char *argv[])
         check(ok_dy,  "Read CNC.Config.ProfileDirty (Int32)", NULL);
         check(ok_wp && wp, "Read CNC.Config.WriteProtect (default true)", NULL);
 
+        /* 10-1b. (2026-12-06, 契约 §18.1) 回零配置读回节点; 原值留作 10-3c 恢复用 */
+        int32_t hm_en = -1, hm_m = -1, hm_dir = -1, hm_to = -1, hm_auto = -1;
+        double hm_sp = -1.0;
+        char hm_order[16] = "";
+        int ok_hen = read_int(client, "CNC.Config.Axis.X.HomeEnable", &hm_en) == 0;
+        int ok_hm  = read_int(client, "CNC.Config.Axis.X.HomeMethod", &hm_m) == 0;
+        int ok_hs  = read_double(client, "CNC.Config.Axis.X.HomeSpeed", &hm_sp) == 0;
+        int ok_hd  = read_int(client, "CNC.Config.Axis.X.HomeDirection", &hm_dir) == 0;
+        int ok_ht  = read_int(client, "CNC.Config.Axis.X.HomeTimeoutMs", &hm_to) == 0;
+        int ok_ho  = read_string(client, "CNC.Config.HomingOrder", hm_order, sizeof(hm_order)) == 0;
+        int ok_ha  = read_int(client, "CNC.Config.HomingAutoOnInit", &hm_auto) == 0;
+        printf("        X homing: enable=%d method=%d speed=%.2f dir=%d timeout=%d "
+               "order=\"%s\" auto=%d\n", hm_en, hm_m, hm_sp, hm_dir, hm_to, hm_order, hm_auto);
+        check(ok_hen, "Read CNC.Config.Axis.X.HomeEnable (Int32)", NULL);
+        check(ok_hm,  "Read CNC.Config.Axis.X.HomeMethod (Int32)", NULL);
+        check(ok_hs,  "Read CNC.Config.Axis.X.HomeSpeed (Double)", NULL);
+        check(ok_hd,  "Read CNC.Config.Axis.X.HomeDirection (Int32)", NULL);
+        check(ok_ht,  "Read CNC.Config.Axis.X.HomeTimeoutMs (Int32)", NULL);
+        check(ok_ho,  "Read CNC.Config.HomingOrder (String)", NULL);
+        check(ok_ha,  "Read CNC.Config.HomingAutoOnInit (Int32)", NULL);
+
         /* 10-2. 写保护拒收: SetPlannerParams → Int32 -2 */
         int32_t rc = 99;
         {
@@ -803,6 +856,19 @@ int main(int argc, char *argv[])
             UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
             snprintf(buf, sizeof(buf), "rc=%d (expect -2)", rc);
             check(cok == 0 && rc == -2, "SetPlannerParams write-protected -> -2", buf);
+        }
+
+        /* 10-2c. (2026-12-06, 契约 §18.2) 回零配置方法同受写保护 → -2 */
+        {
+            int32_t rch = 99;
+            int cok = call_set_homing(client, "X", 35, 12.5, 1, 10000, &rch);
+            snprintf(buf, sizeof(buf), "rc=%d (expect -2)", rch);
+            check(cok == 0 && rch == -2, "SetHoming write-protected -> -2", buf);
+
+            int32_t rco = 99;
+            cok = call_set_homing_order(client, "ZXYBC", -1, &rco);
+            snprintf(buf, sizeof(buf), "rc=%d (expect -2)", rco);
+            check(cok == 0 && rco == -2, "SetHomingOrder write-protected -> -2", buf);
         }
 
         /* 10-2b. (2026-12-03) Home.SetReference 改档案 + 重定义 G53, 同受写保护 → -2 */
@@ -848,6 +914,102 @@ int main(int argc, char *argv[])
             UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
             snprintf(buf, sizeof(buf), "rc=%d (expect -6: power-up anchored axis)", rcr);
             check(cok == 0 && rcr == -6, "Home.SetReference on legacy axis -> -6", buf);
+        }
+
+        /* 10-3c. (2026-12-06, 契约 §18) 回零配置: 写入 + 回读 + 负例 + 结尾恢复。
+         * 原值可能非法 (纯 sim 未配回零时全 0), 恢复时只写回合法值。
+         * OPCUA_PROBE_KEEP=1: 跳过恢复, 保留写入值供落盘检查
+         * (rpc_server sim hw + SMC_MACHINE_PROFILE=测试档案, 纯 sim 不加载档案)。 */
+        {
+            int32_t rch = 99;
+            /* 与运行值相同的字段不改动: 方向/超时沿用原值 (非法则取默认) */
+            const int32_t d0 = (hm_dir == -1) ? -1 : 1;
+            const int32_t t0 = (hm_to >= 1000 && hm_to <= 60000) ? hm_to : 10000;
+
+            int cok = call_set_homing_order(client, "ZXYBC", -1, &rch);
+            char back_order[16] = "";
+            int32_t auto2 = -1;
+            read_string(client, "CNC.Config.HomingOrder", back_order, sizeof(back_order));
+            read_int(client, "CNC.Config.HomingAutoOnInit", &auto2);
+            snprintf(buf, sizeof(buf), "rc=%d order=\"%s\" auto=%d (expect 0 / ZXYBC / %d)",
+                     rch, back_order, auto2, hm_auto);
+            check(cok == 0 && rch == 0 && strcmp(back_order, "ZXYBC") == 0 && auto2 == hm_auto,
+                  "SetHomingOrder(ZXYBC,-1) -> 0, keeps autoOnInit", buf);
+
+            cok = call_set_homing(client, "X", 35, 12.5, d0, t0, &rch);
+            double sp2 = -1.0;
+            int32_t en2 = -1;
+            read_double(client, "CNC.Config.Axis.X.HomeSpeed", &sp2);
+            read_int(client, "CNC.Config.Axis.X.HomeEnable", &en2);
+            snprintf(buf, sizeof(buf), "rc=%d speed=%.2f enable=%d (expect 0 / 12.5 / 1)",
+                     rch, sp2, en2);
+            check(cok == 0 && rch == 0 && sp2 > 12.49 && sp2 < 12.51 && en2 == 1,
+                  "SetHoming(X speed=12.5) -> 0 + readback", buf);
+
+            /* 只改方向: 速度保持 (按字段更新, 不整组重写) */
+            cok = call_set_homing(client, "X", 35, 12.5, -d0, t0, &rch);
+            int32_t dir2 = 0;
+            read_int(client, "CNC.Config.Axis.X.HomeDirection", &dir2);
+            read_double(client, "CNC.Config.Axis.X.HomeSpeed", &sp2);
+            snprintf(buf, sizeof(buf), "rc=%d dir=%d speed=%.2f (expect 0 / %d / 12.5)",
+                     rch, dir2, sp2, -d0);
+            check(cok == 0 && rch == 0 && dir2 == -d0 && sp2 > 12.49 && sp2 < 12.51,
+                  "SetHoming(X dir) leaves speed untouched", buf);
+
+            /* 负例: 全部 -1 */
+            struct {
+                const char *name;
+                const char *axis;
+                int32_t method;
+                double speed;
+                int32_t dir;
+                int32_t timeout;
+            } neg[] = {
+                { "SetHoming timeout 999 -> -1",       "X", 35, 12.5,  1,   999 },
+                { "SetHoming speed -1 -> -1",          "X", 35, -1.0,  1, 10000 },
+                { "SetHoming speed > max_speed -> -1", "X", 35, 1e9,   1, 10000 },
+                { "SetHoming unknown axis Q -> -1",    "Q", 35, 12.5,  1, 10000 },
+                { "SetHoming method 1 -> -1",          "X",  1, 12.5,  1, 10000 },
+                { "SetHoming direction 0 -> -1",       "X", 35, 12.5,  0, 10000 },
+            };
+            for (size_t i = 0; i < sizeof(neg) / sizeof(neg[0]); i++) {
+                rch = 99;
+                cok = call_set_homing(client, neg[i].axis, neg[i].method, neg[i].speed,
+                                      neg[i].dir, neg[i].timeout, &rch);
+                snprintf(buf, sizeof(buf), "rc=%d (expect -1)", rch);
+                check(cok == 0 && rch == -1, neg[i].name, buf);
+            }
+            int32_t to2 = 0;
+            read_int(client, "CNC.Config.Axis.X.HomeDirection", &dir2);
+            read_int(client, "CNC.Config.Axis.X.HomeTimeoutMs", &to2);
+            snprintf(buf, sizeof(buf), "dir=%d timeout=%d (expect %d / %d)", dir2, to2, -d0, t0);
+            check(dir2 == -d0 && to2 == t0, "Homing params unchanged after rejects", buf);
+
+            cok = call_set_homing_order(client, "", -1, &rch);
+            snprintf(buf, sizeof(buf), "rc=%d (expect -1)", rch);
+            check(cok == 0 && rch == -1, "SetHomingOrder(\"\") -> -1", buf);
+            cok = call_set_homing_order(client, "ZQ", -1, &rch);
+            read_string(client, "CNC.Config.HomingOrder", back_order, sizeof(back_order));
+            snprintf(buf, sizeof(buf), "rc=%d order=\"%s\" (expect -1 / ZXYBC)", rch, back_order);
+            check(cok == 0 && rch == -1 && strcmp(back_order, "ZXYBC") == 0,
+                  "SetHomingOrder(\"ZQ\") -> -1, order intact", buf);
+
+            /* 恢复原值。没有"取消配置"接口: 原未启用的轴恢复后仍为已启用 (方法 35 / 轴最大速度)。 */
+            if (getenv("OPCUA_PROBE_KEEP")) {
+                printf("        [OPCUA_PROBE_KEEP=1] homing params left as written\n");
+            } else {
+                const double rs = (hm_sp >= 0.0) ? hm_sp : 0.0;
+                rch = 99;
+                int cok1 = call_set_homing(client, "X", 35, rs, d0, t0, &rch);
+                int cok2 = 0;
+                if (hm_order[0] != '\0') {
+                    rch = 99;
+                    cok2 = call_set_homing_order(client, hm_order, -1, &rch);
+                }
+                snprintf(buf, sizeof(buf), "speed=%.1f dir=%d timeout=%d order=\"%s\" rc=%d",
+                         rs, d0, t0, hm_order, rch);
+                check(cok1 == 0 && cok2 == 0 && rch == 0, "Restore homing params", buf);
+            }
         }
 
         /* 10-4. SetAxisDynamics(X, 0, 60, 200, 200, 0) → 0 + 回读 60 */

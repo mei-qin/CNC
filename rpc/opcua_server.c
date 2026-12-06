@@ -181,6 +181,15 @@ typedef enum {
      * Retreat 方法的出参固定为 Boolean (add_method 硬编码), 原因码走独立变量节点,
      * 上位机在调用失败后读它给出可操作提示 (如"开关已释放 → 请直接复位")。 */
     OV_OT_LAST_REASON,       /* Int32: 最近一次退限请求的原因码 (0=受理) */
+    /* ---- 2026-12-06: 回零配置读回 (契约 §18.1) — 读运行值 g_homing_cfg, 经
+     *      SMC_GetHomingConfig / SMC_GetHomingAllConfig; 写走 Config.SetHoming / SetHomingOrder ---- */
+    OV_CFG_HOME_ENABLE,      /* 每轴 Int32: 该轴回零已配置 */
+    OV_CFG_HOME_METHOD,      /* 每轴 Int32: 回零方法 (当前只支持 35) */
+    OV_CFG_HOME_SPEED,       /* 每轴 Double: 回零速度 mm/s (0 = 轴最大速度) */
+    OV_CFG_HOME_DIRECTION,   /* 每轴 Int32: 1 或 -1 (method 35 的运动方向不取此值) */
+    OV_CFG_HOME_TIMEOUT,     /* 每轴 Int32: 超时 ms */
+    OV_CFG_HOMING_ORDER,     /* String: 回零顺序, 如 "ZXYBC"; 空串 = 未配置 */
+    OV_CFG_HOMING_AUTO_INIT, /* Int32: 1 = 上电自动回零 */
     OV_KIND_COUNT
 } OpcVarKind;
 
@@ -230,7 +239,10 @@ typedef enum {
     OM_HOME_SET_REFERENCE,
     /* ---- 越程退限 (2026-12-04): CNC.Overtravel.Retreat/Stop (Boolean out, 心跳语义) ---- */
     OM_OVERTRAVEL_RETREAT,
-    OM_OVERTRAVEL_STOP
+    OM_OVERTRAVEL_STOP,
+    /* ---- 回零配置 (2026-12-06, 契约 §18.2): 走 config_cb 写保护, Int32 生效码 ---- */
+    OM_CONFIG_SET_HOMING,
+    OM_CONFIG_SET_HOMING_ORDER
 } OpcMethodKind;
 
 /* P3: 配置写保护 (server 级开关, 仿 Fanuc PWE 参数写使能)。
@@ -1145,6 +1157,71 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
         break;
     }
 
+    /* ---- 2026-12-06: 回零配置读回 (契约 §18.1) — 读运行值, 不读档案影子 ---- */
+    case OV_CFG_HOME_ENABLE:
+    case OV_CFG_HOME_METHOD:
+    case OV_CFG_HOME_SPEED:
+    case OV_CFG_HOME_DIRECTION:
+    case OV_CFG_HOME_TIMEOUT: {
+        int enabled = 0, method = 0, dir = 0, timeout = 0;
+        double speed = 0.0;
+        if (ctx->axis_idx < 0 || ctx->axis_idx >= AXIS_NUM
+            || g_axis[ctx->axis_idx].axis_name[0] == '\0'
+            || SMC_GetHomingConfig(g_axis[ctx->axis_idx].axis_name[0],
+                                   &enabled, &method, &speed, &dir, &timeout) != 0) {
+            sc = UA_STATUSCODE_BADINTERNALERROR;
+            break;
+        }
+        switch (ctx->kind) {
+        case OV_CFG_HOME_ENABLE: {
+            UA_Int32 v = (UA_Int32)enabled;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+            break;
+        }
+        case OV_CFG_HOME_METHOD: {
+            UA_Int32 v = (UA_Int32)method;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+            break;
+        }
+        case OV_CFG_HOME_SPEED: {
+            UA_Double v = (UA_Double)speed;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_DOUBLE]);
+            break;
+        }
+        case OV_CFG_HOME_DIRECTION: {
+            UA_Int32 v = (UA_Int32)dir;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+            break;
+        }
+        default: {   /* OV_CFG_HOME_TIMEOUT */
+            UA_Int32 v = (UA_Int32)timeout;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+            break;
+        }
+        }
+        break;
+    }
+    case OV_CFG_HOMING_ORDER: {
+        /* buf 是函数级 160 字节缓冲; 未配置回零时 getter 输出空串 */
+        if (SMC_GetHomingAllConfig(buf, (int)sizeof(buf), NULL) < 0) {
+            sc = UA_STATUSCODE_BADINTERNALERROR;
+            break;
+        }
+        UA_String s = { strlen(buf), (UA_Byte *)buf };
+        sc = UA_Variant_setScalarCopy(&value->value, &s, &UA_TYPES[UA_TYPES_STRING]);
+        break;
+    }
+    case OV_CFG_HOMING_AUTO_INIT: {
+        int auto_on = 0;
+        if (SMC_GetHomingAllConfig(buf, (int)sizeof(buf), &auto_on) < 0) {
+            sc = UA_STATUSCODE_BADINTERNALERROR;
+            break;
+        }
+        UA_Int32 v = (UA_Int32)auto_on;
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        break;
+    }
+
     default: {
         value->hasStatus = true;
         value->status = UA_STATUSCODE_BADINTERNALERROR;
@@ -1628,6 +1705,27 @@ opcua_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
     return UA_Variant_setScalarCopy(output, &ok, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
+/* 2026-12-06: 是否属于"改机床参数"的配置方法 (被拒时记审计事件 0x0004)。
+ * 此前写作 ctx->kind < OM_PLC_FORCEVAR, 依赖枚举顺序 — Home.SetReference 与 SetHoming*
+ * 排在 PLC Force 族之后, 被拒时不进审计。PLC Force 是运行时调机工具, 不算配置。 */
+static int opcua_is_config_kind(uint8_t kind)
+{
+    switch ((OpcMethodKind)kind) {
+    case OM_CONFIG_SET_DYNAMICS:
+    case OM_CONFIG_SET_SOFTLIMIT:
+    case OM_CONFIG_SET_PLANNER:
+    case OM_CONFIG_SET_KINEMATICS:
+    case OM_CONFIG_SET_PPU:
+    case OM_CONFIG_SAVE_PROFILE:
+    case OM_HOME_SET_REFERENCE:
+    case OM_CONFIG_SET_HOMING:
+    case OM_CONFIG_SET_HOMING_ORDER:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* =====================================================================
  *  P3: CNC.Config 方法回调 (契约 §10)
  *
@@ -1823,11 +1921,59 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         break;
     }
 
+    /* ---- 回零配置 (2026-12-06, 契约 §18.2) ---- */
+    case OM_CONFIG_SET_HOMING: {
+        /* in: String axis, Int32 method, Double speedMmS, Int32 direction, Int32 timeoutMs。
+         * 与当前运行值相同的字段不改动 — SMC_ConfigHomingParams 按字段更新, 不经
+         * SMC_ConfigHoming 整组重写 (那会清掉双驱轴的龙门预对中容差)。 */
+        if (inputSize != 5 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_STRING]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_INT32]) ||
+            !UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_DOUBLE]) ||
+            !UA_Variant_hasScalarType(&input[3], &UA_TYPES[UA_TYPES_INT32]) ||
+            !UA_Variant_hasScalarType(&input[4], &UA_TYPES[UA_TYPES_INT32]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        UA_String *s = (UA_String *)input[0].data;
+        if (s && s->length > 0 && s->data)
+            axis_letter = (char)toupper((unsigned char)((char *)s->data)[0]);
+        UA_Int32 method  = *(UA_Int32 *)input[1].data;
+        UA_Double speed  = *(UA_Double *)input[2].data;
+        UA_Int32 dir     = *(UA_Int32 *)input[3].data;
+        UA_Int32 timeout = *(UA_Int32 *)input[4].data;
+        printf("[opcua] Config.SetHoming %c method=%d speed=%.3f dir=%d timeout=%d\n",
+               axis_letter, (int)method, speed, (int)dir, (int)timeout);
+        rc = (SMC_ConfigHomingParams(axis_letter, (int)method, speed,
+                                     (int)dir, (int)timeout) == 0) ? 0 : -1;
+        break;
+    }
+
+    case OM_CONFIG_SET_HOMING_ORDER: {
+        /* in: String order, Int32 autoOnInit (-1 = 保持当前值) */
+        if (inputSize != 2 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_STRING]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_INT32]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        UA_String *s = (UA_String *)input[0].data;
+        char order[32];
+        size_t nlen = (s && s->data) ? s->length : 0;
+        if (nlen >= sizeof(order)) nlen = sizeof(order) - 1;
+        if (nlen > 0 && s->data) memcpy(order, s->data, nlen);
+        order[nlen] = '\0';
+        int auto_on = (int)*(UA_Int32 *)input[1].data;
+        if (auto_on == -1) {
+            char cur[AXIS_NUM + 1];
+            if (SMC_GetHomingAllConfig(cur, (int)sizeof(cur), &auto_on) < 0) auto_on = 0;
+        }
+        printf("[opcua] Config.SetHomingOrder \"%s\" auto_on_init=%d\n", order, auto_on);
+        rc = (SMC_ConfigHomingAllEx(order, auto_on) == 0) ? 0 : -1;
+        break;
+    }
+
     default:
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    if (rc == -1 && ctx->kind < OM_PLC_FORCEVAR)
+    if (rc == -1 && opcua_is_config_kind(ctx->kind))
         EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT, ctx->kind,
                          "config method rejected (busy/validation)");
 
@@ -2173,7 +2319,9 @@ static void build_axis_nodes(UA_Server *s, const UA_NodeId axis_parent)
 }
 
 /* @Context: Non-RealTime Background Thread (server 线程启动期一次)
- * P3: CNC.Config 对象 (契约 §10) — 全局配置变量 + 每轴配置变量 + 6 方法。
+ * P3: CNC.Config 对象 (契约 §10) — 全局配置变量 + 每轴配置变量 + 配置方法。
+ * 2026-12-06: 契约 §18 回零配置落地 — 每轴 +5 变量 (Home*), 全局 +2 (HomingOrder /
+ * HomingAutoOnInit), +2 方法 (SetHoming / SetHomingOrder)。
  * 变量 DataSource 现读 g_axis/g_planner_config/g_kin_config (无缓存);
  * 方法处理器调 SMC_Config* (与 9527 RPC 复用同一批入口)。
  * 拓扑不暴露 (重启级, 仅档案文件); ppu 变量只读, 写走 SetPulsePerUnit。 */
@@ -2192,6 +2340,9 @@ static void build_config_nodes(UA_Server *s, const UA_NodeId ns_cnc)
     add_var(s, "Config.ProfileDirty",     ns_cfg, "ProfileDirty",     &UA_TYPES[UA_TYPES_INT32].typeId,    OV_CFG_DIRTY,        -1, false, -1);
     /* 写保护开关 (仿 Fanuc PWE): 唯一可写配置变量, 默认 true=锁定 */
     add_var(s, "Config.WriteProtect",     ns_cfg, "WriteProtect",     &UA_TYPES[UA_TYPES_BOOLEAN].typeId,  OV_CFG_WRITE_PROTECT,-1, true,  -1);
+    /* 契约 §18.1 (2026-12-06 落地): 回零顺序与上电自动回零, 读运行值 */
+    add_var(s, "Config.HomingOrder",      ns_cfg, "HomingOrder",      &UA_TYPES[UA_TYPES_STRING].typeId,   OV_CFG_HOMING_ORDER, -1, false, -1);
+    add_var(s, "Config.HomingAutoOnInit", ns_cfg, "HomingAutoOnInit", &UA_TYPES[UA_TYPES_INT32].typeId,    OV_CFG_HOMING_AUTO_INIT, -1, false, -1);
 
     /* ---- 每轴配置变量 (按 g_axis_map 拓扑动态, 仿 build_axis_nodes) ---- */
     static const struct {
@@ -2208,6 +2359,12 @@ static void build_config_nodes(UA_Server *s, const UA_NodeId ns_cnc)
         { "SoftLimitEnable", OV_CFG_SL_ENABLE,  1 },
         { "SoftLimitNeg",    OV_CFG_SL_NEG,     0 },
         { "SoftLimitPos",    OV_CFG_SL_POS,     0 },
+        /* 契约 §18.1 (2026-12-06 落地): 回零参数读回 */
+        { "HomeEnable",      OV_CFG_HOME_ENABLE,   1 },
+        { "HomeMethod",      OV_CFG_HOME_METHOD,   1 },
+        { "HomeSpeed",       OV_CFG_HOME_SPEED,    0 },
+        { "HomeDirection",   OV_CFG_HOME_DIRECTION,1 },
+        { "HomeTimeoutMs",   OV_CFG_HOME_TIMEOUT,  1 },
     };
 
     for (int letter = 0; letter < 26; letter++) {
@@ -2286,6 +2443,27 @@ static void build_config_nodes(UA_Server *s, const UA_NodeId ns_cnc)
     }
     add_config_method(s, "Config.SaveProfile", ns_cfg, "SaveProfile",
                       "explicit save machine profile", OM_CONFIG_SAVE_PROFILE, NULL, 0);
+    /* 契约 §18.2 (2026-12-06 落地): 回零配置写方法 */
+    {
+        UA_Argument in[5] = {
+            arg_in_string("axis",     "axis letter"),
+            arg_in_int32("method",    "homing method (35 only)"),
+            arg_in_double("speedMmS", "homing speed mm/s (0 = axis max speed; must not exceed it)"),
+            arg_in_int32("direction", "+1 / -1 (not used by method 35)"),
+            arg_in_int32("timeoutMs", "timeout 1000..60000"),
+        };
+        add_config_method(s, "Config.SetHoming", ns_cfg, "SetHoming",
+                          "set per-axis homing params; fields equal to current values are left untouched",
+                          OM_CONFIG_SET_HOMING, in, 5);
+    }
+    {
+        UA_Argument in[2] = {
+            arg_in_string("order",     "homing order, e.g. ZXYBC"),
+            arg_in_int32("autoOnInit", "1 = home on power-up, 0 = manual, -1 = keep current"),
+        };
+        add_config_method(s, "Config.SetHomingOrder", ns_cfg, "SetHomingOrder",
+                          "set homing order (idle only)", OM_CONFIG_SET_HOMING_ORDER, in, 2);
+    }
 }
 
 /* @Context: Non-RealTime Background Thread (server 线程启动期一次)
@@ -2623,6 +2801,11 @@ static void build_address_space(UA_Server *s)
         add_var(s, "Limit.Diag", ns_limit, "Diag", &UA_TYPES[UA_TYPES_STRING].typeId,
                 OV_LIMIT_DIAG, -1, false, -2);
     }
+
+    /* 2026-12-06: 池占用可见化 — 池满时节点被静默丢弃 (契约 §28.1), 加节点前据此核对余量 */
+    printf("[opcua] ctx pools: var %d/%d, method %d/%d\n",
+           g_var_ctx_n, (int)(sizeof(g_var_ctx_pool) / sizeof(g_var_ctx_pool[0])),
+           g_mtd_ctx_n, (int)(sizeof(g_mtd_ctx_pool) / sizeof(g_mtd_ctx_pool[0])));
 }
 
 /* =====================================================================

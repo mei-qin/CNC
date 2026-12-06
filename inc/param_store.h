@@ -225,7 +225,9 @@ void param_store_notify_gantry_align(char axis_letter, int tol, int timeout_ms);
 void param_store_notify_planner(double tol, double acc);
 void param_store_notify_kinematics(double tool, double px, double py, double pz);
 void param_store_notify_safelift(double safe_z, double speed, int auto_on);
-void param_store_notify_homing(char axis_letter, int method, int timeout, int dir);
+/* search_speed (mm/s) 同步入档案 hm_speed (2026-12-06 起; 此前只同步方法/方向/超时) */
+void param_store_notify_homing(char axis_letter, int method, double search_speed,
+                               int timeout, int dir);
 void param_store_notify_homing_all(const char *order, int auto_on_init);
 
 /* MPG 手轮 (2026-12-02): SMC_MpgConfigure 钩子 — vel_mode/accel_fraction 写入即存 */

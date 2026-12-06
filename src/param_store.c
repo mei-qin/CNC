@@ -1325,19 +1325,21 @@ void param_store_notify_safelift(double safe_z, double speed, int auto_on)
                      (int32_t)(safe_z * 100.0), msg);
 }
 
-void param_store_notify_homing(char axis_letter, int method, int timeout, int dir)
+void param_store_notify_homing(char axis_letter, int method, double search_speed,
+                               int timeout, int dir)
 {
     pthread_mutex_lock(&g_ps_mutex);
     if (!g_profile.loaded) { pthread_mutex_unlock(&g_ps_mutex); return; }
     int ai = ps_find_axis(&g_profile, axis_letter);
     if (ai < 0) { pthread_mutex_unlock(&g_ps_mutex); return; }
     ProfileAxis_t *ax = &g_profile.ax[ai];
-    if (ax->hm_enable == 1 && ax->hm_method == method
+    if (ax->hm_enable == 1 && ax->hm_method == method && ax->hm_speed == search_speed
         && ax->hm_timeout_ms == timeout && ax->hm_direction == dir) {
         pthread_mutex_unlock(&g_ps_mutex);
         return;
     }
     ax->hm_enable = 1; ax->hm_method = method;
+    ax->hm_speed = search_speed;
     ax->hm_timeout_ms = timeout; ax->hm_direction = dir;
     char name[8];
     strncpy(name, g_profile.axis_order[ai], sizeof(name) - 1);
@@ -1346,7 +1348,8 @@ void param_store_notify_homing(char axis_letter, int method, int timeout, int di
     pthread_mutex_unlock(&g_ps_mutex);
 
     char msg[SMC_EVENT_MSG_LEN];
-    snprintf(msg, sizeof(msg), "homing %s: m=%d t=%dms dir=%d", name, method, timeout, dir);
+    snprintf(msg, sizeof(msg), "homing %s: m=%d v=%.1f t=%dms dir=%d",
+             name, method, search_speed, timeout, dir);
     EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE, method, msg);
 }
 
