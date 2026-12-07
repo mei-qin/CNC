@@ -5,9 +5,11 @@
  *    1. 编译期默认档案 ps_default_profile() = 原 rpc_server.c g_hw_* 表
  *       的等价物 (前期实机开发测试值), 保证无文件时行为与改造前完全一致
  *       (零回归风险)。修复轮 P1-2 (2026-11-24) 起: 文件显式损坏/不可读
- *       不再回退默认继续运行, load 返回 -1 由调用方拒绝启动。
+ *       不再回退默认继续运行, load 返回 -1 由调用方拒绝启动; 实机缺文件
+ *       由 kernel_init_hw 拒绝启动, 默认档案只供 sim / 诊断工具自举。
  *    2. INI 解析为"默认值 + 文件覆盖"合并语义: 缺 key 保默认, 文件里
- *       显式 PS_TODO_* 哨兵维持 IBN 填空分级 (A 拒启动 / B 跳过警告)。
+ *       显式 PS_TODO_* 哨兵维持 IBN 填空分级 (A 拒启动 / B 跳过警告)。数值 key 一律
+ *       整串严格解析 (2026-12-07): 残缺 / 带尾巴 / 溢出 / nan / inf 按行号致命。
  *    3. notify 钩子按"影子旧值 vs 新值"判变化 — 相等则完全 no-op,
  *       boot 应用期 (file→SMC_Config*) 天然静默, 无需 in_boot 标志。
  *    4. 写入即存: 有变化的 notify → 审计 0x0003 + 原子落盘 (非 sim)。
@@ -39,6 +41,7 @@
 static MachineProfile_t g_profile;          /* 影子档案 (mutex 保护) */
 static pthread_mutex_t  g_ps_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int              g_ps_saved_sim_warn = 0;  /* sim 拒写只告警一次 */
+static int              g_ps_io_failed = 0;       /* 最近一次落盘 I/O 失败 (mutex 保护) */
 
 /* =====================================================================
  *  编译期默认档案 (原 rpc_server.c g_hw_* 表原值, 单一维护点)
@@ -229,6 +232,54 @@ static int ps_parse_int_strict(const char *val, long *out)
     return 0;
 }
 
+/* 整串严格 int32: ps_parse_int_strict 基础上钳到 int32 范围。base 10 用于普通整数,
+ * base 0 用于带 0x 前缀的位掩码。
+ * @return 0=成功写 *out; -1=非法 */
+static int ps_parse_i32_strict(const char *val, int base, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(val, &end, base);
+    if (end == val || errno == ERANGE || *end != '\0'
+        || v < INT32_MIN || v > INT32_MAX) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+/* 整串严格 double: 残缺 ("abc")、带尾巴 ("5abc")、溢出、nan、inf 一律拒绝。
+ * 宽松 strtod 会把它们静默变成 0 或被截断的数, 再被当成真实限值使用。
+ * @return 0=成功写 *out; -1=非法 */
+static int ps_parse_double_strict(const char *val, double *out)
+{
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(val, &end);
+    if (end == val || errno == ERANGE || *end != '\0' || !isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
+
+/* 整串严格 uint32 (base 0, 支持 0x 前缀; 拒绝负号与溢出)。
+ * @return 0=成功写 *out; -1=非法 */
+static int ps_parse_u32_strict(const char *val, uint32_t *out)
+{
+    char *end = NULL;
+    errno = 0;
+    if (*val == '-') return -1;
+    unsigned long v = strtoul(val, &end, 0);
+    if (end == val || errno == ERANGE || *end != '\0' || v > UINT32_MAX) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* 数值解析失败的统一提示 (行号 + 节/轴 + key + 原值) */
+static int ps_bad_value(int lineno, const char *section, const char *key, const char *val)
+{
+    fprintf(stderr, "[param_store] line %d: invalid [%s] %s='%s'\n",
+            lineno, section, key, val);
+    return -1;
+}
+
 /* Phase 1 (2026-11-23): [limit_src] input 字段解析 (大小写不敏感)。
  * @return 0=成功写 *out (LimitInput_t 值); -1=非法 */
 static int ps_limit_input_parse(const char *val, int *out)
@@ -280,22 +331,23 @@ static int ps_parse_axis_line(MachineProfile_t *p, char axis_letter,
     for (size_t f = 0; f < sizeof(g_axis_fields) / sizeof(g_axis_fields[0]); f++) {
         if (strcmp(key, g_axis_fields[f].key) != 0) continue;
         void *field = (char *)&p->ax[ai] + g_axis_fields[f].offset;
-        /* Bad reference data must never become a floating axis or a zero offset. */
-        if (strncmp(key, "ref_", 4) == 0 || !strcmp(key,"gantry_enable_tol_pulse")) {
-            long v;
-            if (ps_parse_int_strict(val, &v) != 0 || v < INT32_MIN || v > INT32_MAX ||
-                (!strcmp(key,"gantry_enable_tol_pulse") && v<0) ||
-                (!strcmp(key, "ref_type") && v != 0 && v != 1)) {
-                fprintf(stderr, "[param_store] line %d: invalid %s=%s\n", lineno, key, val);
-                return -1;
-            }
-            *(int *)field = (int)v;
+        /* 轴参数一律整串严格解析。此前只有 ref_* / gantry_enable_tol_pulse 严格, 其余走
+         * strtod/strtol 不查尾巴: "abc" 静默变 0 (soft_limit_neg=abc → 0.0 被接受),
+         * "-5OO" 被截成 -5, "nan" 成为 NaN 并越过 "<= 0" 类校验。参考点数据尤其不能
+         * 变成悬空轴或零偏置。 */
+        if (g_axis_fields[f].is_double) {
+            double d;
+            if (ps_parse_double_strict(val, &d) != 0)
+                return ps_bad_value(lineno, p->axis_order[ai], key, val);
+            *(double *)field = d;
             return 0;
         }
-        if (g_axis_fields[f].is_double)
-            *(double *)field = strtod(val, NULL);
-        else
-            *(int *)field = (int)strtol(val, NULL, 10);
+        int v;
+        if (ps_parse_i32_strict(val, 10, &v) != 0
+            || (!strcmp(key, "gantry_enable_tol_pulse") && v < 0)
+            || (!strcmp(key, "ref_type") && v != 0 && v != 1))
+            return ps_bad_value(lineno, p->axis_order[ai], key, val);
+        *(int *)field = v;
         return 0;
     }
     printf("[param_store] 行 %d: 未知轴参数 '%s.%s' (忽略)\n",
@@ -303,50 +355,64 @@ static int ps_parse_axis_line(MachineProfile_t *p, char axis_letter,
     return 0;   /* 未知轴 key 容忍 (前向兼容) */
 }
 
+/* 数值 key 的严格取值 (仅 ps_parse_global_line 使用): 解析失败 → 带行号致命; 成功 → 赋值 */
+#define PS_GET_D(dst) do { if (!d_ok) return ps_bad_value(lineno, section, key, val); \
+                            (dst) = dv; } while (0)
+#define PS_GET_I(dst) do { if (!i_ok) return ps_bad_value(lineno, section, key, val); \
+                            (dst) = iv; } while (0)
+
 static int ps_parse_global_line(MachineProfile_t *p, const char *section,
                                 const char *key, const char *val, int lineno)
 {
+    /* 各节数值 key 一律严格解析 (整串消费 / 无溢出 / double 须有限), 按 key 取对应类型;
+     * 字符串值 ([homing] order) 与未知 key 不受影响。此前宽解析下 "abc" 静默变 0、
+     * "50 ; note" 被截成 50、"nan" 成为 NaN。 */
+    double dv = 0.0;
+    int iv = 0;
+    const int d_ok = (ps_parse_double_strict(val, &dv) == 0);
+    const int i_ok = (ps_parse_i32_strict(val, 10, &iv) == 0);
+
     if (strcmp(section, "general") == 0) {
         /* version/axis_order 在 ps_parse_file 专门处理, 此处兜底忽略 */
         (void)key; (void)val;
         return 0;
     }
     if (strcmp(section, "kinematics") == 0) {
-        if      (strcmp(key, "tool_len") == 0) p->tool_len = strtod(val, NULL);
-        else if (strcmp(key, "pivot_x") == 0)  p->pivot_x  = strtod(val, NULL);
-        else if (strcmp(key, "pivot_y") == 0)  p->pivot_y  = strtod(val, NULL);
-        else if (strcmp(key, "pivot_z") == 0)  p->pivot_z  = strtod(val, NULL);
-        else if (strcmp(key, "singularity_rmax") == 0) p->singularity_rmax = strtod(val, NULL);
-        else if (strcmp(key, "chain_order") == 0) p->chain_order = (int)strtol(val, NULL, 10);
+        if      (strcmp(key, "tool_len") == 0) PS_GET_D(p->tool_len);
+        else if (strcmp(key, "pivot_x") == 0)  PS_GET_D(p->pivot_x);
+        else if (strcmp(key, "pivot_y") == 0)  PS_GET_D(p->pivot_y);
+        else if (strcmp(key, "pivot_z") == 0)  PS_GET_D(p->pivot_z);
+        else if (strcmp(key, "singularity_rmax") == 0) PS_GET_D(p->singularity_rmax);
+        else if (strcmp(key, "chain_order") == 0) PS_GET_I(p->chain_order);
         else { printf("[param_store] 行 %d: 未知 [kinematics] key '%s' (忽略)\n", lineno, key); }
         return 0;
     }
     if (strcmp(section, "planner") == 0) {
-        if      (strcmp(key, "corner_tolerance") == 0)   p->corner_tolerance   = strtod(val, NULL);
-        else if (strcmp(key, "max_centripetal_acc") == 0) p->max_centripetal_acc = strtod(val, NULL);
+        if      (strcmp(key, "corner_tolerance") == 0)   PS_GET_D(p->corner_tolerance);
+        else if (strcmp(key, "max_centripetal_acc") == 0) PS_GET_D(p->max_centripetal_acc);
         else { printf("[param_store] 行 %d: 未知 [planner] key '%s' (忽略)\n", lineno, key); }
         return 0;
     }
     if (strcmp(section, "safelift") == 0) {
-        if      (strcmp(key, "safe_z_mm") == 0)        p->safe_z_mm       = strtod(val, NULL);
-        else if (strcmp(key, "lift_speed_mm_s") == 0)  p->lift_speed_mm_s = strtod(val, NULL);
-        else if (strcmp(key, "auto_on_alarm") == 0)    p->auto_on_alarm   = (int)strtol(val, NULL, 10);
+        if      (strcmp(key, "safe_z_mm") == 0)        PS_GET_D(p->safe_z_mm);
+        else if (strcmp(key, "lift_speed_mm_s") == 0)  PS_GET_D(p->lift_speed_mm_s);
+        else if (strcmp(key, "auto_on_alarm") == 0)    PS_GET_I(p->auto_on_alarm);
         else { printf("[param_store] 行 %d: 未知 [safelift] key '%s' (忽略)\n", lineno, key); }
         return 0;
     }
     if (strcmp(section, "homing") == 0) {
         if      (strcmp(key, "order") == 0)        strncpy(p->homing_order, val, sizeof(p->homing_order) - 1);
-        else if (strcmp(key, "auto_on_init") == 0) p->auto_on_init = (int)strtol(val, NULL, 10);
+        else if (strcmp(key, "auto_on_init") == 0) PS_GET_I(p->auto_on_init);
         else { printf("[param_store] 行 %d: 未知 [homing] key '%s' (忽略)\n", lineno, key); }
         return 0;
     }
     if (strcmp(section, "mpg") == 0) {
         /* MPG 手轮 (2026-12-02): 参数越界按安全方向钳制 (运动参数, 非安全链) */
-        if      (strcmp(key, "enable") == 0)          p->mpg_enable = (int)strtol(val, NULL, 10);
-        else if (strcmp(key, "vel_mode") == 0)        p->mpg_vel_mode = (int)strtol(val, NULL, 10);
-        else if (strcmp(key, "accel_fraction") == 0)  p->mpg_accel_fraction = strtod(val, NULL);
-        else if (strcmp(key, "scale_default_mm") == 0) p->mpg_scale_default_mm = strtod(val, NULL);
-        else if (strcmp(key, "usb_enable") == 0)      p->mpg_usb_enable = (int)strtol(val, NULL, 10);
+        if      (strcmp(key, "enable") == 0)          PS_GET_I(p->mpg_enable);
+        else if (strcmp(key, "vel_mode") == 0)        PS_GET_I(p->mpg_vel_mode);
+        else if (strcmp(key, "accel_fraction") == 0)  PS_GET_D(p->mpg_accel_fraction);
+        else if (strcmp(key, "scale_default_mm") == 0) PS_GET_D(p->mpg_scale_default_mm);
+        else if (strcmp(key, "usb_enable") == 0)      PS_GET_I(p->mpg_usb_enable);
         else { printf("[param_store] 行 %d: 未知 [mpg] key '%s' (忽略)\n", lineno, key); }
         if (p->mpg_accel_fraction < 0.05) p->mpg_accel_fraction = 0.05;
         else if (p->mpg_accel_fraction > 1.0) p->mpg_accel_fraction = 1.0;
@@ -359,13 +425,13 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
          * 安全参数越界不做静默降级: 返回 -1 → ps_parse_file 判致命 →
          * 整档案拒绝加载回退编译期默认 (默认 6 路链, 安全方向) */
         if (strcmp(key, "count") == 0) {
-            int n = (int)strtol(val, NULL, 10);
-            if (n < 0 || n > PS_LASER_IL_MAX) {
+            if (!i_ok) return ps_bad_value(lineno, section, key, val);
+            if (iv < 0 || iv > PS_LASER_IL_MAX) {
                 printf("[param_store] 行 %d: laser_interlock count=%d 越界 (0..%d)\n",
-                       lineno, n, PS_LASER_IL_MAX);
+                       lineno, iv, PS_LASER_IL_MAX);
                 return -1;
             }
-            p->laser_il_count = n;
+            p->laser_il_count = iv;
             return 0;
         }
         int idx = -1;
@@ -374,12 +440,12 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
                 printf("[param_store] 行 %d: 非法 key '%s'\n", lineno, key);
                 return -1;
             }
-            int b = (int)strtol(val, NULL, 10);
-            if (b < 0 || b > 15) {
-                printf("[param_store] 行 %d: bit_%d=%d 越界 (0-15)\n", lineno, idx, b);
+            if (!i_ok) return ps_bad_value(lineno, section, key, val);
+            if (iv < 0 || iv > 15) {
+                printf("[param_store] 行 %d: bit_%d=%d 越界 (0-15)\n", lineno, idx, iv);
                 return -1;
             }
-            p->laser_il_bit[idx] = b;
+            p->laser_il_bit[idx] = iv;
             return 0;
         }
         if (strncmp(key, "mask_", 5) == 0) {
@@ -387,9 +453,12 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
                 printf("[param_store] 行 %d: 非法 key '%s'\n", lineno, key);
                 return -1;
             }
-            int m = (int)strtol(val, NULL, 0);   /* 支持 0x 前缀 */
-            if (m <= 0 || (m & 0x8000)) {
-                printf("[param_store] 行 %d: mask_%d=0x%X 非法 (须>0 且不含 bit15)\n",
+            int m;
+            if (ps_parse_i32_strict(val, 0, &m) != 0)   /* 支持 0x 前缀 */
+                return ps_bad_value(lineno, section, key, val);
+            /* 应用侧按 uint16 截断后使用, 高于 bit15 的位必须在此拒绝 */
+            if (m <= 0 || m > 0x7FFF) {
+                printf("[param_store] 行 %d: mask_%d=0x%X 非法 (须 1..0x7FFF)\n",
                        lineno, idx, m);
                 return -1;
             }
@@ -403,7 +472,7 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
     if (strcmp(section, "laser_io") == 0) {
         /* P0-4a (2026-09-10): PDO 布局 6 参数。安全方向同 laser_interlock:
          * 越界整档案拒绝 (防 8 点端子误配 2 字节 → IOmap 越界读邻站) */
-        int v = (int)strtol(val, NULL, 10);
+        int v = i_ok ? iv : -1;   /* 非法值在下方越界判定前先按解析失败报出 */
         if      (strcmp(key, "di_byte_off") == 0) p->laser_io_di_off = v;
         else if (strcmp(key, "di_bytes") == 0)    p->laser_io_di_bytes = v;
         else if (strcmp(key, "do_byte_off") == 0) p->laser_io_do_off = v;
@@ -414,6 +483,7 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
             printf("[param_store] 行 %d: 未知 [laser_io] key '%s' (忽略)\n", lineno, key);
             return 0;
         }
+        if (!i_ok) return ps_bad_value(lineno, section, key, val);
         if ((p->laser_io_di_off < 0 || p->laser_io_di_off > 63)
             || (p->laser_io_do_off < 0 || p->laser_io_do_off > 63)
             || (p->laser_io_ao_off < 0 || p->laser_io_ao_off > 63)
@@ -429,10 +499,11 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
     if (strcmp(section, "periph_ai") == 0) {
         /* P1.5-1 (2026-09-14): AI 通道 4 参数 + 每通道满量程。
          * 越界整档案拒绝 (同 laser_io 语义)。 */
-        if (strcmp(key, "slave") == 0)      p->periph_ai_slave = (int)strtol(val, NULL, 10);
-        else if (strcmp(key, "byte_off") == 0) p->periph_ai_off = (int)strtol(val, NULL, 10);
-        else if (strcmp(key, "stride") == 0)   p->periph_ai_stride = (int)strtol(val, NULL, 10);
-        else if (strcmp(key, "count") == 0)    p->periph_ai_count = (int)strtol(val, NULL, 10);
+        int v = i_ok ? iv : -1;   /* 非法值在下方越界判定前先按解析失败报出 */
+        if (strcmp(key, "slave") == 0)      p->periph_ai_slave = v;
+        else if (strcmp(key, "byte_off") == 0) p->periph_ai_off = v;
+        else if (strcmp(key, "stride") == 0)   p->periph_ai_stride = v;
+        else if (strcmp(key, "count") == 0)    p->periph_ai_count = v;
         else if (strncmp(key, "fs_", 3) == 0) {
             int idx = -1;
             if (sscanf(key + 3, "%d", &idx) != 1
@@ -440,13 +511,15 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
                 printf("[param_store] 行 %d: 非法 key '%s'\n", lineno, key);
                 return -1;
             }
-            p->periph_ai_fs[idx] = strtod(val, NULL);
+            if (!d_ok) return ps_bad_value(lineno, section, key, val);
+            p->periph_ai_fs[idx] = dv;
             return 0;
         }
         else {
             printf("[param_store] 行 %d: 未知 [periph_ai] key '%s' (忽略)\n", lineno, key);
             return 0;
         }
+        if (!i_ok) return ps_bad_value(lineno, section, key, val);
         if (p->periph_ai_slave < -1 || p->periph_ai_off < 0 || p->periph_ai_off > 63
             || (p->periph_ai_stride != 2 && p->periph_ai_stride != 4)
             || p->periph_ai_count < 0 || p->periph_ai_count > PS_PERIPH_AI_MAX) {
@@ -459,13 +532,13 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
     if (strcmp(section, "ecat_topo") == 0) {
         /* P0-4a: 期望拓扑表 — count=N + vendor_i/product_i 对 (0x 前缀, 0=通配) */
         if (strcmp(key, "count") == 0) {
-            int n = (int)strtol(val, NULL, 10);
-            if (n < 0 || n > PS_ECAT_TOPO_MAX) {
+            if (!i_ok) return ps_bad_value(lineno, section, key, val);
+            if (iv < 0 || iv > PS_ECAT_TOPO_MAX) {
                 printf("[param_store] 行 %d: ecat_topo count=%d 越界 (0..%d)\n",
-                       lineno, n, PS_ECAT_TOPO_MAX);
+                       lineno, iv, PS_ECAT_TOPO_MAX);
                 return -1;
             }
-            p->ecat_topo_count = n;
+            p->ecat_topo_count = iv;
             return 0;
         }
         int idx = -1;
@@ -474,7 +547,10 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
                 printf("[param_store] 行 %d: 非法 key '%s'\n", lineno, key);
                 return -1;
             }
-            p->ecat_topo_vendor[idx] = (uint32_t)strtoul(val, NULL, 0);
+            uint32_t u;
+            if (ps_parse_u32_strict(val, &u) != 0)
+                return ps_bad_value(lineno, section, key, val);
+            p->ecat_topo_vendor[idx] = u;
             return 0;
         }
         if (strncmp(key, "product_", 8) == 0) {
@@ -482,7 +558,10 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
                 printf("[param_store] 行 %d: 非法 key '%s'\n", lineno, key);
                 return -1;
             }
-            p->ecat_topo_product[idx] = (uint32_t)strtoul(val, NULL, 0);
+            uint32_t u;
+            if (ps_parse_u32_strict(val, &u) != 0)
+                return ps_bad_value(lineno, section, key, val);
+            p->ecat_topo_product[idx] = u;
             return 0;
         }
         printf("[param_store] 行 %d: 未知 [ecat_topo] key '%s' (忽略)\n",
@@ -576,6 +655,8 @@ static int ps_parse_global_line(MachineProfile_t *p, const char *section,
     }
     return -1;   /* 未知 section — 由调用方决定是否致命 */
 }
+#undef PS_GET_D
+#undef PS_GET_I
 
 /* @return 0=解析成功; -1=致命 (版本不符/未知轴/坏 axis_order) */
 static int ps_parse_file(MachineProfile_t *p, FILE *fp)
@@ -587,6 +668,7 @@ static int ps_parse_file(MachineProfile_t *p, FILE *fp)
     int  version_ok = 0;
     int  order_ok = 0;
     int  axis_dep_seen = 0;   /* 修复轮 P1-1: 已见 [axis.*]/[limit_src] (按下标写入) */
+    int  homing_order_seen = 0;   /* [homing] order 是否已显式出现 */
 
     while (fgets(line, sizeof(line), fp)) {
         lineno++;
@@ -662,9 +744,25 @@ static int ps_parse_file(MachineProfile_t *p, FILE *fp)
                 }
                 p->axis_count = n;
                 order_ok = 1;
+                /* 编译期默认回零顺序 "ZXYBC" 假定五轴。减轴档案若没有显式写 [homing] order,
+                 * 默认顺序按已配置轴过滤 (3 轴 → "ZXY"), 否则顺序里的 B/C 不存在:
+                 * 要么回零整组静默失效 (旧行为), 要么被一致性校验拒启。 */
+                if (!homing_order_seen) {
+                    char ho[sizeof(p->homing_order)];
+                    int m = 0;
+                    for (const char *k = "ZXYBC"; *k; k++)
+                        for (int j = 0; j < n; j++)
+                            if (p->axis_order[j][0] == *k && m < (int)sizeof(ho) - 1)
+                                ho[m++] = *k;
+                    memset(p->homing_order, 0, sizeof(p->homing_order));
+                    memcpy(p->homing_order, ho, (size_t)m);
+                }
             }
             continue;
         }
+
+        if (strcmp(section, "homing") == 0 && strcmp(key, "order") == 0)
+            homing_order_seen = 1;   /* 显式给出的回零顺序不随 axis_order 改写 */
 
         if (cur_axis != '\0') {
             if (ps_parse_axis_line(p, cur_axis, key, val, lineno) != 0) return -1;
@@ -764,8 +862,8 @@ static void ps_write_axis_block(FILE *fp, const MachineProfile_t *p, int i)
     fprintf(fp, "\n");
 }
 
-/* @return 0=成功; -1=sim 拒绝; -2=I/O 失败 (调用方持锁状态之外使用) */
-static int ps_save_locked(const MachineProfile_t *p)
+/* @return 0=成功; -1=sim 拒绝; -2=I/O 失败 */
+static int ps_write_file(const MachineProfile_t *p)
 {
     if (g_sim_mode) {
         /* 防污染语义: sim 会话写【默认路径】会覆盖实机同目录档案 → 拒绝。
@@ -914,6 +1012,17 @@ static int ps_save_locked(const MachineProfile_t *p)
     return 0;
 }
 
+/* 所有落盘的唯一出口 (调用方持 g_ps_mutex): 记录最近一次 I/O 结果, 供
+ * param_store_save_failed() 向配置调用方回话。sim 拒写 (-1) 是设计行为, 不算失败。
+ * @return 0=成功; -1=sim 拒绝; -2=I/O 失败 */
+static int ps_save_locked(const MachineProfile_t *p)
+{
+    int rc = ps_write_file(p);
+    if (rc == 0) g_ps_io_failed = 0;
+    else if (rc == -2) g_ps_io_failed = 1;
+    return rc;
+}
+
 /* =====================================================================
  *  公开 API
  * ===================================================================== */
@@ -1023,7 +1132,7 @@ int param_store_check(void)
             printf("[hw][A?] 拓扑未填: %s (master/slave 从站 ID)\n", p->axis_order[i]);
             fatal = 1;
         }
-        if (a->ppu == PS_TODO_D || a->ppu <= 0.0) {
+        if (!isfinite(a->ppu) || !(a->ppu > 0.0)) {
             printf("[hw][A?] 脉冲当量未填或非法: %s\n", p->axis_order[i]);
             fatal = 1;
         }
@@ -1036,20 +1145,47 @@ int param_store_check(void)
         if (a->ref_type == 1 && !a->sl_enable)
             printf("[hw][B?] 绝对式轴未启用软限位: %s (无法做上电校验, 不会建立参考)\n",
                    p->axis_order[i]);
-        /* B 级: 动力学 */
-        if (a->max_speed == PS_TODO_D)
-            printf("[hw][B?] 动力学未填: %s (apply 跳过, 用系统保守默认)\n",
-                   p->axis_order[i]);
+        /* A 级: 轴动力学整组必填且合法 (判据同 SMC_ConfigAxisDynamics)。此前是 B 级
+         * (未填只警告并跳过 apply): 轴带着系统默认 200mm/s 上电, 比档案值宽数倍;
+         * 整组任一项非法被拒时同样如此, 轴类型还会退回线性。 */
+        if (!isfinite(a->max_speed) || !isfinite(a->max_acc) || !isfinite(a->max_dec)
+            || !isfinite(a->eq_radius)
+            || !(a->max_speed > 0.0) || !(a->max_acc > 0.0) || !(a->max_dec > 0.0)
+            || (a->dyn_type != 0 && a->dyn_type != 1)
+            || (a->dyn_type == 1 && !(a->eq_radius > 0.0))) {
+            printf("[hw][A?] 轴动力学未填或非法: %s "
+                   "(axis_type/max_speed/max_acc/max_dec/eq_radius)\n", p->axis_order[i]);
+            fatal = 1;
+        }
     }
     if (p->safe_z_mm == PS_TODO_D) {
         printf("[hw][A?] SafeLiftZ 安全高度未填 (激光头防撞, 必填)\n");
         fatal = 1;
     }
-    if (p->tool_len == PS_TODO_D || p->pivot_z == PS_TODO_D)
-        printf("[hw][B?] 五轴运动学未填 (apply 跳过, RTCP 不可用)\n");
+    /* 四项须全部填写: 只填一部分时, 留下的哨兵会被当成 -999999mm 的真实偏置参与 RTCP 逆解 */
+    if (p->tool_len == PS_TODO_D || p->pivot_x == PS_TODO_D
+        || p->pivot_y == PS_TODO_D || p->pivot_z == PS_TODO_D)
+        printf("[hw][B?] 五轴运动学未填齐 (tool_len/pivot_x/pivot_y/pivot_z 须全部填写; "
+               "apply 跳过, RTCP 不可用)\n");
+
+    /* A 级: 回零顺序一致性。SMC_ConfigHomingAllEx 会把顺序中尚未使能的轴按内置
+     * 默认值 (m35 / 10mm/s / +1 / 10s) 强制使能, 所以顺序里出现未配置的轴
+     * (整个回零静默失效) 或 homing_enable=0 的轴 (运行值与档案不符) 都必须拒绝。
+     * 档案未显式给出顺序时, ps_parse_file 已按已配置轴过滤掉编译期默认里的多余轴。 */
+    for (const char *c = p->homing_order; *c; c++) {
+        int ai = ps_find_axis(p, *c);
+        if (ai < 0) {
+            printf("[hw][A?] 回零顺序含未配置的轴 '%c' ([homing] order)\n", *c);
+            fatal = 1;
+        } else if (!p->ax[ai].hm_enable) {
+            printf("[hw][A?] 回零顺序中的轴未使能回零: %s (homing_enable=0)\n",
+                   p->axis_order[ai]);
+            fatal = 1;
+        }
+    }
 
     if (fatal) {
-        fprintf(stderr, "[param_store] A 级参数存在未填项, 拒绝启动 (防 sim 值上实机)\n");
+        fprintf(stderr, "[param_store] A 级参数未填或不合法, 拒绝启动 (防 sim 值上实机)\n");
         return -1;
     }
     printf("[param_store] 档案校验通过 (A 级已填满)\n");
@@ -1087,9 +1223,19 @@ void param_store_mark_saved(void)
     pthread_mutex_unlock(&g_ps_mutex);
 }
 
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+int param_store_save_failed(void)
+{
+    pthread_mutex_lock(&g_ps_mutex);
+    int f = g_ps_io_failed;
+    pthread_mutex_unlock(&g_ps_mutex);
+    return f;
+}
+
 int param_store_set_axis_ppu(char axis_letter, double ppu)
 {
-    if (ppu <= 0.0) return -4;
+    if (!isfinite(ppu) || !(ppu > 0.0)) return -4;
     pthread_mutex_lock(&g_ps_mutex);
     int ai = ps_find_axis(&g_profile, axis_letter);
     if (ai < 0) { pthread_mutex_unlock(&g_ps_mutex); return -1; }
@@ -1118,13 +1264,20 @@ int param_store_set_axis_ppu(char axis_letter, double ppu)
  * =====================================================================
  * 公共尾处理: changed!=0 → dirty + 审计 0x0003 + 写入即存 (非 sim)。
  * EventLogger_Push 在锁外调 (其内部无锁, 但保持与项目其他调用点一致的
- * "锁外推送" 习惯, 避免潜在重入)。
+ * "锁外推送" 习惯, 避免潜在重入)。唯一例外是 ps_commit_change 里的落盘失败
+ * 告警: 它按持锁期间的 rc 判定, 而 EventLogger_Push 本身无锁, 安全。
  */
 static int ps_commit_change(void)
 {
     g_profile.dirty = 1;
     int rc = ps_save_locked(&g_profile);
-    if (rc == 0) g_profile.dirty = 0;
+    if (rc == 0) {
+        g_profile.dirty = 0;
+    } else if (rc == -2) {
+        /* 运行值已改而档案没存上, 重启会回退 — 此前只有 stdout 一行, 无审计事件 */
+        EventLogger_Push(SEVERITY_ALARM, SOURCE_CONFIG, PS_EV_SAVE, -1,
+                         "profile write FAILED, change not persisted");
+    }
     return rc;
 }
 

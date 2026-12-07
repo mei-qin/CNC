@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <ctype.h>
+#include <math.h>            /* isfinite (SetPulsePerUnit 入参) */
 #include <sys/stat.h>
 
 #include "open62541.h"
@@ -1732,11 +1733,23 @@ static int opcua_is_config_kind(uint8_t kind)
  *  返回码 (Int32, 生效级语义 — 市场对齐 Fanuc 参数生效级/Siemens MD 等级):
  *    0  = 已生效 (SMC_Config* 静止闸门保证 idle, 对后续运动段生效)
  *    2  = 已保存待重启生效 (ppu: 运行期改会撕裂 RT 位置映射, 只入档案)
+ *    3  = 运行值已生效, 但档案落盘 I/O 失败 (ProfileDirty=1, 重启后回退;
+ *         sim 默认路径按设计不落盘, 不算失败) — 2026-12-07
  *   -1  = 被拒 (运行中 / 校验失败 / 轴不存在)
  *   -2  = 写保护 (WriteProtect=true, 仿 Fanuc PWE 锁定)
  *
- *  写入即存: SMC_Config* 内部 param_store_notify → 审计 0x0003 + 原子落盘。
+ *  写入即存: SMC_Config* 内部 param_store_notify → 审计 0x0003 + 原子落盘
+ *  (落盘 I/O 失败另推 0x0005 ALARM)。
  * ===================================================================== */
+/* SMC_Config* 成功后的生效码: 运行值已改; 写入即存遇到 I/O 失败则回 3。 */
+// @Context: Non-RealTime Background Thread (OPC UA server 线程)
+// @Safe: Math functions, blocking, and I/O are allowed.
+static UA_Int32 cfg_rc(int smc_rc)
+{
+    if (smc_rc != 0) return -1;
+    return param_store_save_failed() ? 3 : 0;
+}
+
 static UA_StatusCode
 opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                        const UA_NodeId *methodId, void *methodContext,
@@ -1785,7 +1798,7 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         UA_Double r = *(UA_Double *)input[5].data;
         printf("[opcua] Config.SetAxisDynamics %c t=%d v=%.3f a=%.3f d=%.3f r=%.3f\n",
                axis_letter, type, v, a, d, r);
-        rc = (SMC_ConfigAxisDynamics(axis_letter, (int)type, v, a, d, r) == 0) ? 0 : -1;
+        rc = cfg_rc(SMC_ConfigAxisDynamics(axis_letter, (int)type, v, a, d, r));
         break;
     }
 
@@ -1805,7 +1818,7 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         UA_Double pos = *(UA_Double *)input[3].data;
         printf("[opcua] Config.SetSoftLimit %c en=%d [%.3f, %.3f]\n",
                axis_letter, en, neg, pos);
-        rc = (SMC_ConfigSoftLimit(axis_letter, (int)en, neg, pos) == 0) ? 0 : -1;
+        rc = cfg_rc(SMC_ConfigSoftLimit(axis_letter, (int)en, neg, pos));
         break;
     }
 
@@ -1818,7 +1831,7 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         UA_Double tol = *(UA_Double *)input[0].data;
         UA_Double acc = *(UA_Double *)input[1].data;
         printf("[opcua] Config.SetPlannerParams tol=%.4f acc=%.1f\n", tol, acc);
-        rc = (SMC_ConfigPlannerParams(tol, acc) == 0) ? 0 : -1;
+        rc = cfg_rc(SMC_ConfigPlannerParams(tol, acc));
         break;
     }
 
@@ -1836,14 +1849,15 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         UA_Double pz = *(UA_Double *)input[3].data;
         printf("[opcua] Config.SetKinematics tool=%.2f pivot=(%.2f, %.2f, %.2f)\n",
                tool, px, py, pz);
-        SMC_ConfigKinematicsOffset(tool, px, py, pz);
+        int krc = SMC_ConfigKinematicsOffset(tool, px, py, pz);
         double tool_off[3]  = {0.0, 0.0, tool};
         double pivot_off[3] = {px, py, pz};
-        SMC_ConfigKinematics(KIN_HEAD_HEAD,
-                             g_axis_map['B'-'A'], 1,
-                             g_axis_map['C'-'A'], 2,
-                             tool_off, pivot_off);
-        rc = 0;
+        if (SMC_ConfigKinematics(KIN_HEAD_HEAD,
+                                 g_axis_map['B'-'A'], 1,
+                                 g_axis_map['C'-'A'], 2,
+                                 tool_off, pivot_off) != 0)
+            krc = -1;
+        rc = cfg_rc(krc);
         break;
     }
 
@@ -1860,7 +1874,7 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         UA_Double ppu = *(UA_Double *)input[1].data;
         printf("[opcua] Config.SetPulsePerUnit %c ppu=%.4f (pending restart)\n",
                axis_letter, ppu);
-        if (ppu <= 0.0) {
+        if (!isfinite(ppu) || !(ppu > 0.0)) {
             rc = -1;
             break;
         }
@@ -1942,8 +1956,8 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
         UA_Int32 timeout = *(UA_Int32 *)input[4].data;
         printf("[opcua] Config.SetHoming %c method=%d speed=%.3f dir=%d timeout=%d\n",
                axis_letter, (int)method, speed, (int)dir, (int)timeout);
-        rc = (SMC_ConfigHomingParams(axis_letter, (int)method, speed,
-                                     (int)dir, (int)timeout) == 0) ? 0 : -1;
+        rc = cfg_rc(SMC_ConfigHomingParams(axis_letter, (int)method, speed,
+                                           (int)dir, (int)timeout));
         break;
     }
 
@@ -1965,7 +1979,7 @@ opcua_config_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sess
             if (SMC_GetHomingAllConfig(cur, (int)sizeof(cur), &auto_on) < 0) auto_on = 0;
         }
         printf("[opcua] Config.SetHomingOrder \"%s\" auto_on_init=%d\n", order, auto_on);
-        rc = (SMC_ConfigHomingAllEx(order, auto_on) == 0) ? 0 : -1;
+        rc = cfg_rc(SMC_ConfigHomingAllEx(order, auto_on));
         break;
     }
 
@@ -2431,7 +2445,7 @@ static void build_config_nodes(UA_Server *s, const UA_NodeId ns_cnc)
             arg_in_double("pivotZ",  "pivot offset Z"),
         };
         add_config_method(s, "Config.SetKinematics", ns_cfg, "SetKinematics",
-                          "set 5-axis kinematics offsets", OM_CONFIG_SET_KINEMATICS, in, 4);
+                          "set 5-axis kinematics offsets (idle only)", OM_CONFIG_SET_KINEMATICS, in, 4);
     }
     {
         UA_Argument in[2] = {

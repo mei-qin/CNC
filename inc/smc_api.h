@@ -51,6 +51,7 @@ int SMC_ConfigRotWrapEnable(char axis_letter, int enable);
 int SMC_ConfigSingularityRmax(double rmax);
 
 // 3.配置轴的龙门同步报警参数
+// 机器运动中 (程序/点动/手轮/回零/抬升) 拒绝。返回: 0=ok, -1=轴未配置/机器运动中
 int SMC_ConfigGantrySyncAlarm(char axis_letter, int enable, int32_t tolerance_pulse, int32_t max_error_pulse, int time_ms);
 
 
@@ -295,19 +296,30 @@ int SMC_ClearAlarm(void);
 int SMC_EmergencyStop(int reason_code, const char *message);
 
 // 配置轴的脉冲/单位 (例如 脉冲/mm 或 脉冲/度)，用于位置/速度换算
-void SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit);
+// 运行期只允许在全机静止且该轴位于 G53 零点时修改: PDO 脉冲 = 机械坐标 × ppu +
+// home_offset, 位置非零时改 ppu 是指令阶跃 (红线 #5)。离开零点后请走档案重启级
+// (OPC UA CNC.Config.SetPulsePerUnit)。
+// 返回: 0=已写入; -1=被拒 (越程武装 / 轴未配置 / 非有限正数 / 运动中 / 位置非零), 不写 g_axis
+int SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit);
 
 // 配置轴动力学参数（类型、最大速度、最大加减速、旋转轴等效半径）
 // equivalent_radius: 仅旋转轴有效（mm/deg），线性轴传 0.0
+// type: 0=线性 1=旋转; max_v/max_a/max_d 须为有限正数, 旋转轴 equivalent_radius 须为有限正数。
+// 机器运动中 (程序/点动/手轮/回零/抬升) 拒绝。rot_wrap_enable 只在轴类型变化时按新类型
+// 重置默认, 类型不变时保留显式设置 (INI rot_wrap_enable / SMC_ConfigRotWrapEnable)。
+// 新最大速度不得低于该轴已配置的回零固定速度 (m35 回零块不受 max_speed 钳制)。
+// 返回: 0=ok, -1=被拒
 int SMC_ConfigAxisDynamics(char axis_letter, int type, double max_v, double max_a, double max_d, double equivalent_radius);
 
 // 配置规划器参数（G64 拐角容差、最大向心加速度）
+// 两值须为有限正数; 机器运动中拒绝。返回: 0=ok, -1=被拒
 int SMC_ConfigPlannerParams(double tolerance, double max_centripetal_acc);
 
 // 配置运动学偏置参数（BC 双摆头: 刀具长度 + B→C 旋转中心偏置）
 // tool_len:    刀具长度 (mm), 沿主轴 -Z 方向
 // pivot_x/y/z: C 轴旋转中心到 B 轴旋转中心的物理偏置 (mm)
-void SMC_ConfigKinematicsOffset(double tool_len, double pivot_x, double pivot_y, double pivot_z);
+// 偏置被 parser 逐段读 (RTCP 逆解), 机器运动中拒绝; 非有限值拒绝。返回: 0=ok, -1=被拒
+int SMC_ConfigKinematicsOffset(double tool_len, double pivot_x, double pivot_y, double pivot_z);
 
 // 配置通用五轴运动学构型 (Head-Head / Table-Table / Mixed)
 // type:        构型枚举 (KIN_HEAD_HEAD / KIN_TABLE_TABLE / KIN_MIXED)
@@ -315,7 +327,8 @@ void SMC_ConfigKinematicsOffset(double tool_len, double pivot_x, double pivot_y,
 // r2_idx/axis: 第 2 旋转轴的底层索引和旋转维度
 // tool_off:    主轴面到刀尖的偏置 [3] (mm)
 // pivot_off:   两旋转中心之间的偏置 [3] (mm)
-void SMC_ConfigKinematics(int type,
+// 机器运动中拒绝; 偏置非有限值拒绝。返回: 0=ok, -1=被拒
+int SMC_ConfigKinematics(int type,
                           int r1_idx, int r1_axis,
                           int r2_idx, int r2_axis,
                           double tool_off[3], double pivot_off[3]);
@@ -550,11 +563,12 @@ int SMC_GetSafeLiftState(int *out_state, double *out_progress_mm);
 // gantry_align_*, 供上电档案应用与 RPC 0x005B 使用; 运行期部分更新用 SMC_ConfigHomingParams)
 // axis_letter:   轴字母
 // method:        35 (当前唯一支持), 1-19 拒绝 (-3)
-// search_speed:  method 35 回零速度 mm/s (>0 固定速度; 0 = RT 用轴 max_speed)
+// search_speed:  method 35 回零速度 mm/s (>0 固定速度, 不得超过该轴 max_speed —
+//                m35 运动块不钳制; 0 = RT 用轴 max_speed)
 // creep_speed:   >0 时记录, method 35 不使用; <=0 时存 1.0
 // direction:     +1 / -1 (必须显式给出; method 35 的运动方向由零点位置决定, 此值不参与)
 // timeout_ms:    超时 [1000, 60000], 大行程轴可设 30000
-// 返回: 0=ok, -1=轴未配置/参数非法/系统运行中, -3=method 不支持
+// 返回: 0=ok, -1=轴未配置/参数非法/超过轴最大速度/机器运动中, -3=method 不支持
 int SMC_ConfigHoming(char axis_letter, int method, double search_speed,
                      double creep_speed, int direction, int timeout_ms);
 

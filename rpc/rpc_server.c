@@ -236,10 +236,12 @@ static int handle_client_request(int client_fd)
             res_hdr.err_code = SMC_ERR_PARAM; break;
         }
         SmcConfigPulsePerUnitReq *req = (SmcConfigPulsePerUnitReq *)payload;
-        SMC_ConfigPulsePerUnit(req->axis_letter, req->pulse_per_unit);
-        res_hdr.err_code = SMC_OK;
+        /* 无 Res 的 void 命令: 被拒 (非法值 / 运动中 / 不在 G53 零点) 经 err_code 回传 */
+        res_hdr.err_code = (SMC_ConfigPulsePerUnit(req->axis_letter, req->pulse_per_unit) == 0)
+                         ? SMC_OK : SMC_ERR_PARAM;
         resp_payload_len = 0;
-        printf("[rpc] 脉冲当量: %c ppu=%.1f\n", req->axis_letter, req->pulse_per_unit);
+        printf("[rpc] 脉冲当量: %c ppu=%.1f ret=%d\n",
+               req->axis_letter, req->pulse_per_unit, res_hdr.err_code);
         break;
     }
     case SMC_CMD_CONFIG_AXIS_DYNAMICS: {
@@ -276,9 +278,10 @@ static int handle_client_request(int client_fd)
             res_hdr.err_code = SMC_ERR_PARAM; break;
         }
         SmcConfigKinematicsOffsetReq *req = (SmcConfigKinematicsOffsetReq *)payload;
-        SMC_ConfigKinematicsOffset(
-            req->tool_len, req->pivot_x, req->pivot_y, req->pivot_z);
-        res_hdr.err_code = SMC_OK;
+        /* 无 Res 的 void 命令: 被拒 (运动中 / 非有限值) 经 err_code 回传 */
+        res_hdr.err_code = (SMC_ConfigKinematicsOffset(
+            req->tool_len, req->pivot_x, req->pivot_y, req->pivot_z) == 0)
+            ? SMC_OK : SMC_ERR_PARAM;
         resp_payload_len = 0;
         break;
     }
@@ -287,12 +290,13 @@ static int handle_client_request(int client_fd)
             res_hdr.err_code = SMC_ERR_PARAM; break;
         }
         SmcConfigKinematicsReq *req = (SmcConfigKinematicsReq *)payload;
-        /* C 数组参数按地址传入; wire 端 tool_off/pivot_off 已是 double[3] */
-        SMC_ConfigKinematics(req->type,
+        /* C 数组参数按地址传入; wire 端 tool_off/pivot_off 已是 double[3]。
+         * 无 Res 的 void 命令: 被拒 (运动中 / 非有限值) 经 err_code 回传 */
+        res_hdr.err_code = (SMC_ConfigKinematics(req->type,
                              req->r1_idx, req->r1_axis,
                              req->r2_idx, req->r2_axis,
-                             req->tool_off, req->pivot_off);
-        res_hdr.err_code = SMC_OK;
+                             req->tool_off, req->pivot_off) == 0)
+            ? SMC_OK : SMC_ERR_PARAM;
         resp_payload_len = 0;
         printf("[rpc] 运动学: type=%d r1=(%d,%d) r2=(%d,%d)\n",
                req->type, req->r1_idx, req->r1_axis, req->r2_idx, req->r2_axis);

@@ -507,8 +507,23 @@ void SMC_Close(void)
 
 // ================== 轴配置 ==================
 
+// 全机静止 (2026-12-03 为改软限位而设, 现为所有改运动参数的 SMC_Config* 共用) —
+// 程序未运行、轨迹已完、无点动/手轮/回零/抬升。后四者活动期间 is_moving=0,
+// 只查队列与插补器会把它们当成静止放行。
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+static int smc_motion_standstill(void)
+{
+    return !g_parser_ctrl.is_running && is_trajectory_finished()
+        && (g_interpolator.homing_state == 0 || g_interpolator.homing_state == 3)
+        && g_interpolator.safe_lift_state == 0
+        && atomic_load_explicit(&g_interpolator.jog_active_req, memory_order_acquire) == 0
+        && !g_interpolator.mpg_active;
+}
+
 // @Context: Non-RealTime Background Thread（仅初始化阶段或停机重配置时调用）
-// @Thread-Safety: 写入 g_axis[] 和 g_axis_map[]；加工运行中（队列未空 / 插补器未静止）
+// @Thread-Safety: Requires atomic operations or lock-free design.
+//                 写入 g_axis[] 和 g_axis_map[]；机器运动中（程序/点动/手轮/回零/抬升）
 //                 禁止调用，否则会撕裂 RT 线程读取的 slave_ids[]，引发 PDO 映射错乱。
 //
 // 语义说明：
@@ -533,9 +548,9 @@ int SMC_ConfigAxisTopology(const char* axis_name, int is_dual_drive, int master_
     // ===== 重新配置分支：字母已映射，覆盖现有槽位的拓扑参数 =====
     int existing_idx = g_axis_map[letter - 'A'];
     if(existing_idx >= 0) {
-        // 安全闸门：加工运行中禁止修改拓扑（与 SMC_ConfigAxisDynamics 一致）
-        if(g_parser_ctrl.is_running || !is_trajectory_finished()) {
-            printf("[SMC_API ERROR] 系统运行中（队列未空或插补器未静止），"
+        // 安全闸门：机器运动中禁止修改拓扑（与 SMC_ConfigAxisDynamics 一致）
+        if (!smc_motion_standstill()) {
+            printf("[SMC_API ERROR] 机器运动中 (程序/点动/手轮/回零/抬升), "
                    "禁止重新配置 '%s' 拓扑！\n", axis_name);
             return -1;
         }
@@ -629,16 +644,6 @@ int SMC_ConfigAxisReference(char axis_letter, int type, int off0, int off1){
     return 0;
 }
 
-// 2026-12-03: 全机静止 (改软限位的前置条件) — 程序未运行、轨迹已完、无点动/手轮/回零/抬升
-static int smc_motion_standstill(void)
-{
-    return !g_parser_ctrl.is_running && is_trajectory_finished()
-        && (g_interpolator.homing_state == 0 || g_interpolator.homing_state == 3)
-        && g_interpolator.safe_lift_state == 0
-        && atomic_load_explicit(&g_interpolator.jog_active_req, memory_order_acquire) == 0
-        && !g_interpolator.mpg_active;
-}
-
 int SMC_ConfigSoftLimit(char axis_letter, int enable, double neg_limit_mm, double pos_limit_mm){
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
@@ -714,10 +719,20 @@ int SMC_ConfigSingularityRmax(double rmax){
     return 0;
 }
 
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: Requires atomic operations or lock-free design.
+//   写 g_axis[] 的龙门同步报警阈值 (RT 每周期读并累加 _current_sync_timer)。
+//   机器运动中拒绝 (2026-12-07; 此前无闸门): 运动中放宽阈值并清计时器会掩盖
+//   正在累积的龙门偏差报警。返回: 0=ok, -1=轴未配置/机器运动中
 int SMC_ConfigGantrySyncAlarm(char axis_letter, int enable, int32_t tolerance_pulse, int32_t max_error_pulse, int time_ms){
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
         printf("[SMC_API] 轴 '%c' 未配置，无法设置龙门同步报警！\n", toupper((unsigned char)axis_letter));
+        return -1;
+    }
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigGantrySyncAlarm 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改\n");
         return -1;
     }
     g_axis[idx].enable_sync_alarm    = enable;
@@ -735,31 +750,58 @@ int SMC_ConfigGantrySyncAlarm(char axis_letter, int enable, int32_t tolerance_pu
 
 // P2 (2026-08-28): 加静止守卫 — ppu 变更会撕裂 RT 位置映射
 //   (PDO 脉冲 = 机械坐标 × ppu + home_offset, 红线 #5), 运行中/队列未空一律拒绝。
-//   void 签名保持不变 (拒绝时 printf + 审计事件, 不写 g_axis)。
-void SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit){
+// 2026-12-07: 守卫收紧为全机静止, 并只允许在 G53 零点改 — 位置非零时改 ppu 等于给伺服
+//   一个 pos × Δppu 的指令阶跃, 而 home_offset 运行中不可重锚。上电路径在位置 0 调用,
+//   不受影响; OPC UA SetPulsePerUnit 走档案 (重启级), 不经此处。
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: Requires atomic operations or lock-free design.
+//   写 g_axis[].pulse_per_unit (RT 每周期读); 全机静止闸门保证无并发运动。
+// 返回: 0=已写入; -1=被拒 (越程武装 / 轴未配置 / 非有限正数 / 运动中 / 位置非零), 不写 g_axis
+int SMC_ConfigPulsePerUnit(char axis_letter, double pulse_per_unit)
+{
     if (overtravel_enabled()) {
         smc_reject_armed(axis_letter, "ConfigPulsePerUnit");
-        return;
+        return -1;
     }
     int idx = axis_lookup(axis_letter);
     if(idx < 0) {
         printf("[SMC_API] 轴 '%c' 未配置，无法设置脉冲当量！\n", toupper((unsigned char)axis_letter));
-        return;
+        return -1;
     }
-    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API ERROR] 系统运行中，禁止修改 %s 脉冲当量 (位置映射连续性)!\n",
-               g_axis[idx].axis_name);
-        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT,
-                         (int32_t)(pulse_per_unit * 1000.0),
+    if (!isfinite(pulse_per_unit) || !(pulse_per_unit > 0.0)) {
+        printf("[SMC_API ERROR] %s 脉冲当量 %.6g 非法 (须为有限正数)!\n",
+               g_axis[idx].axis_name, pulse_per_unit);
+        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT, idx,
+                         "ppu rejected: must be finite and positive");
+        return -1;
+    }
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API ERROR] 机器运动中 (程序/点动/手轮/回零/抬升), "
+               "禁止修改 %s 脉冲当量 (位置映射连续性)!\n", g_axis[idx].axis_name);
+        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT, idx,
                          "ppu change rejected (motion active)");
-        return;
+        return -1;
+    }
+    if (fabs(g_axis[idx].current_cmd_pos) > 1e-6) {
+        printf("[SMC_API ERROR] %s 不在 G53 零点 (pos=%.6g), 禁止修改脉冲当量 (指令脉冲会阶跃)!\n",
+               g_axis[idx].axis_name, g_axis[idx].current_cmd_pos);
+        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT, idx,
+                         "ppu change rejected (axis not at G53 zero)");
+        return -1;
     }
     g_axis[idx].pulse_per_unit = pulse_per_unit;
     param_store_notify_ppu(axis_letter, pulse_per_unit);
+    return 0;
 }
 
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
 // @Thread-Safety: Requires atomic operations or lock-free design.
-// 写入 g_axis[] 全局数组，仅允许在初始化阶段（加工停止时）调用。
+// 写入 g_axis[] 全局数组，仅允许在初始化阶段（机器静止时）调用。
+// 返回: 0=ok; -1=越程武装 / 轴未配置 / 机器运动中 / 参数非法 (type 须 0 或 1; 速度与
+//       加速度须为有限正数; 旋转轴 equivalent_radius 须为有限正数;
+//       新最大速度不得低于该轴已配置的回零固定速度)
 int SMC_ConfigAxisDynamics(char axis_letter, int type, double max_v, double max_a, double max_d, double equivalent_radius){
     if (overtravel_enabled()) return smc_reject_armed(axis_letter, "ConfigAxisDynamics");
     int idx = axis_lookup(axis_letter);
@@ -767,25 +809,42 @@ int SMC_ConfigAxisDynamics(char axis_letter, int type, double max_v, double max_
         printf("[SMC_API ERROR] 轴 '%c' 未配置！\n", toupper((unsigned char)axis_letter));
         return -1;
     }
-    if(g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API ERROR] 系统运行中（队列未空或插补器未静止），禁止修改轴动力学参数！\n");
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API ERROR] 机器运动中 (程序/点动/手轮/回零/抬升)，禁止修改轴动力学参数！\n");
         return -1;
     }
-    if(max_v <= 0.0 || max_a <= 0.0 || max_d <= 0.0) {
-        printf("[SMC_API ERROR] %s 动力学参数必须大于0！Vmax=%.1f, Amax=%.1f, Dmax=%.1f\n",
+    if(type != 0 && type != 1) {
+        printf("[SMC_API ERROR] %s 轴类型 type=%d 非法 (0=线性 1=旋转)！\n",
+               g_axis[idx].axis_name, type);
+        return -1;
+    }
+    if(!isfinite(max_v) || !isfinite(max_a) || !isfinite(max_d) || !isfinite(equivalent_radius)
+       || !(max_v > 0.0) || !(max_a > 0.0) || !(max_d > 0.0)) {
+        printf("[SMC_API ERROR] %s 动力学参数必须为有限正数！Vmax=%.6g, Amax=%.6g, Dmax=%.6g\n",
                g_axis[idx].axis_name, max_v, max_a, max_d);
         return -1;
     }
-    if(type == 1 && equivalent_radius <= 0.0) {
-        printf("[SMC_API ERROR] %s 为旋转轴，equivalent_radius 必须大于0！\n",
+    if(type == 1 && !(equivalent_radius > 0.0)) {
+        printf("[SMC_API ERROR] %s 为旋转轴，equivalent_radius 必须为有限正数！\n",
                g_axis[idx].axis_name);
         return -1;
     }
+    /* m35 回零固定速度不受 max_speed 钳制: 调低最大速度时复查, 否则"先配回零速度、
+     * 后调低最大速度"会留下一个超限的回零速度。要降速请先调低回零速度。 */
+    if (g_homing_cfg.axis[idx].enabled && g_homing_cfg.axis[idx].search_speed_mm_s > 0.0
+        && g_homing_cfg.axis[idx].search_speed_mm_s > max_v) {
+        printf("[SMC_API ERROR] %s 回零固定速度 %.2f 超过新最大速度 %.2f, 先调低回零速度\n",
+               g_axis[idx].axis_name, g_homing_cfg.axis[idx].search_speed_mm_s, max_v);
+        return -1;
+    }
+    int old_type = g_axis[idx].axis_type;
     g_axis[idx].axis_type          = type;
     g_axis[idx].equivalent_radius  = equivalent_radius;
-    /* P0: 旋转轴 wrap 默认随 axis_type 开启 (INI rot_wrap_enable=0 或
-     * SMC_ConfigRotWrapEnable 可单独关闭); 线性轴恒 0 */
-    g_axis[idx].rot_wrap_enable    = (type == 1) ? 1 : 0;
+    /* P0: 旋转轴 wrap 默认随 axis_type 开启 — 只在轴类型变化时重置 (→旋转 开, →线性 恒 0)。
+     * 类型不变时保留显式设置 (INI rot_wrap_enable=0 / SMC_ConfigRotWrapEnable): 无条件重置
+     * 会让运行期改一次动力学就悄悄打开 wrap, 而运行期没有接口能关回去。 */
+    if (old_type != type)
+        g_axis[idx].rot_wrap_enable    = (type == 1) ? 1 : 0;
     __sync_synchronize();
     g_axis[idx].max_speed = max_v;
     g_axis[idx].max_acc   = max_a;
@@ -797,14 +856,18 @@ int SMC_ConfigAxisDynamics(char axis_letter, int type, double max_v, double max_
     return 0;
 }
 
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
 // @Thread-Safety: Requires atomic operations or lock-free design.
+// 返回: 0=ok; -1=机器运动中 / 参数非法 (须为有限正数)
 int SMC_ConfigPlannerParams(double tolerance, double max_centripetal_acc){
-    if(g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API ERROR] 系统运行中（队列未空或插补器未静止），禁止修改规划器参数！\n");
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API ERROR] 机器运动中 (程序/点动/手轮/回零/抬升)，禁止修改规划器参数！\n");
         return -1;
     }
-    if(tolerance <= 0.0 || max_centripetal_acc <= 0.0) {
-        printf("[SMC_API ERROR] 规划器参数必须大于0！tolerance=%.4f, centripetal_acc=%.1f\n",
+    if(!isfinite(tolerance) || !isfinite(max_centripetal_acc)
+       || !(tolerance > 0.0) || !(max_centripetal_acc > 0.0)) {
+        printf("[SMC_API ERROR] 规划器参数必须为有限正数！tolerance=%.6g, centripetal_acc=%.6g\n",
                tolerance, max_centripetal_acc);
         return -1;
     }
@@ -818,9 +881,23 @@ int SMC_ConfigPlannerParams(double tolerance, double max_centripetal_acc){
     return 0;
 }
 
-// @Context: Non-RealTime Background Thread (初始化阶段调用)
-// @Thread-Safety: 写入运动学全局偏置，仅允许停机时配置
-void SMC_ConfigKinematicsOffset(double tool_len, double pivot_x, double pivot_y, double pivot_z) {
+// 运动学偏置被 parser 线程逐段读 (RTCP 逆解), 加工途中改动会让后续段的映射突变,
+// 故与其他 SMC_Config* 一样受全机静止闸门约束 (2026-12-07; 此前无闸门)。
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: Requires atomic operations or lock-free design.
+//   写 g_kin_config; 静止闸门保证 parser 不在解析运动段。
+// 返回: 0=ok; -1=机器运动中 / 偏置非有限值
+int SMC_ConfigKinematicsOffset(double tool_len, double pivot_x, double pivot_y, double pivot_z) {
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API ERROR] 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改运动学偏置\n");
+        return -1;
+    }
+    if (!isfinite(tool_len) || !isfinite(pivot_x) || !isfinite(pivot_y) || !isfinite(pivot_z)) {
+        printf("[SMC_API ERROR] 运动学偏置须为有限值 (tool_len=%.6g, pivot=%.6g/%.6g/%.6g)\n",
+               tool_len, pivot_x, pivot_y, pivot_z);
+        return -1;
+    }
     g_kin_config.tool_offset[0] = 0.0;
     g_kin_config.tool_offset[1] = 0.0;
     g_kin_config.tool_offset[2] = tool_len; // 沿 -Z 方向
@@ -830,14 +907,26 @@ void SMC_ConfigKinematicsOffset(double tool_len, double pivot_x, double pivot_y,
     printf("[SMC_API] 运动学偏置: tool_len=%.2f mm, pivot=(%.2f, %.2f, %.2f) mm\n",
            tool_len, pivot_x, pivot_y, pivot_z);
     param_store_notify_kinematics(tool_len, pivot_x, pivot_y, pivot_z);
+    return 0;
 }
 
-// @Context: Non-RealTime Background Thread (初始化阶段调用)
-// @Thread-Safety: 写入运动学全局配置，仅允许停机时配置
-void SMC_ConfigKinematics(int type,
+// @Context: Non-RealTime Background Thread
+// @Safe: Math functions, blocking, and I/O are allowed.
+// @Thread-Safety: Requires atomic operations or lock-free design.
+// 返回: 0=ok; -1=机器运动中 / 偏置非有限值
+int SMC_ConfigKinematics(int type,
                           int r1_idx, int r1_axis,
                           int r2_idx, int r2_axis,
                           double tool_off[3], double pivot_off[3]) {
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API ERROR] 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改运动学构型\n");
+        return -1;
+    }
+    if (!isfinite(tool_off[0]) || !isfinite(tool_off[1]) || !isfinite(tool_off[2])
+        || !isfinite(pivot_off[0]) || !isfinite(pivot_off[1]) || !isfinite(pivot_off[2])) {
+        printf("[SMC_API ERROR] 运动学偏置须为有限值\n");
+        return -1;
+    }
     g_kin_config.type      = type;
     g_kin_config.rot_1_idx = r1_idx;
     g_kin_config.rot_1_axis = r1_axis;
@@ -849,6 +938,7 @@ void SMC_ConfigKinematics(int type,
            type, r1_idx, r1_axis, r2_idx, r2_axis);
     /* 与 ConfigKinematicsOffset 连续调用时, 影子已同值 → no-op, 无重复审计 */
     param_store_notify_kinematics(tool_off[2], pivot_off[0], pivot_off[1], pivot_off[2]);
+    return 0;
 }
 
 // P1 (2026-09-04): 配置双摆头链序 — G43.5 姿态解算与 Kinematics_Inverse 装配共用。
@@ -1991,8 +2081,8 @@ int SMC_ConfigSafeLiftZ(char z_letter, double safe_z_mm,
                toupper((unsigned char)z_letter));
         return -1;
     }
-    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API] ConfigSafeLiftZ 系统运行中, 禁止修改\n");
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigSafeLiftZ 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改\n");
         return -1;
     }
     // 旋转轴 (axis_type=1) 抬升语义无效, 拒绝
@@ -2001,9 +2091,10 @@ int SMC_ConfigSafeLiftZ(char z_letter, double safe_z_mm,
                g_axis[idx].axis_name);
         return -1;
     }
-    if (lift_speed_mm_s <= 0.0) {
-        printf("[SMC_API] ConfigSafeLiftZ lift_speed=%.2f 必须 > 0\n",
-               lift_speed_mm_s);
+    // NaN 会越过 "> 0" 与 "超软限位" 两个判定成为抬升目标, 须显式拦下
+    if (!isfinite(lift_speed_mm_s) || !(lift_speed_mm_s > 0.0) || !isfinite(safe_z_mm)) {
+        printf("[SMC_API] ConfigSafeLiftZ lift_speed=%.6g 须为有限正数, safe_z=%.6g 须为有限值\n",
+               lift_speed_mm_s, safe_z_mm);
         return -1;
     }
     // safe_z 超软限位正限: 拒绝 + 报警事件 (event 0x0044)
@@ -2107,8 +2198,8 @@ int SMC_ConfigHoming(char axis_letter, int method, double search_speed,
                toupper((unsigned char)axis_letter));
         return -1;
     }
-    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API] ConfigHoming 系统运行中, 禁止修改\n");
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigHoming 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改\n");
         return -1;
     }
     // v1 仅支持 method 35; method 1-19 需硬件 home switch (未接入)
@@ -2128,9 +2219,16 @@ int SMC_ConfigHoming(char axis_letter, int method, double search_speed,
         return -1;
     }
     // v1.5: search_speed 语义激活 — m35 回零速度 (>0 固定 mm/s; 0 = RT 用轴 max_speed)
-    if (search_speed < 0.0) {
-        printf("[SMC_API] ConfigHoming search_speed=%.2f 必须 >= 0 (0=轴 max_speed)\n",
+    if (!isfinite(search_speed) || search_speed < 0.0) {
+        printf("[SMC_API] ConfigHoming search_speed=%.6g 非法 (须为有限值且 >= 0; 0=轴 max_speed)\n",
                search_speed);
+        return -1;
+    }
+    // m35 回零运动块直接用该固定速度且不受 max_speed 钳制 (判据同 SMC_ConfigHomingParams)。
+    // 上电档案路径 (kernel_init_hw) 与 RPC 0x005B 都经此处, 此前只有运行期接口校验。
+    if (search_speed > 0.0 && search_speed > g_axis[idx].max_speed) {
+        printf("[SMC_API] ConfigHoming %s: search_speed=%.2f 超过轴最大速度 %.2f mm/s\n",
+               g_axis[idx].axis_name, search_speed, g_axis[idx].max_speed);
         return -1;
     }
 
@@ -2161,8 +2259,8 @@ int SMC_ConfigGantryAlign(char axis_letter, int32_t tol_pulse, int timeout_ms)
                toupper((unsigned char)axis_letter));
         return -1;
     }
-    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API] ConfigGantryAlign 系统运行中, 禁止修改\n");
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigGantryAlign 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改\n");
         return -1;
     }
     if (g_axis[idx].slave_count < 2) {
@@ -2204,8 +2302,8 @@ int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init)
         printf("[SMC_API] ConfigHomingAllEx order_letters 为空\n");
         return -1;
     }
-    if (g_parser_ctrl.is_running || !is_trajectory_finished()) {
-        printf("[SMC_API] ConfigHomingAllEx 系统运行中, 禁止修改\n");
+    if (!smc_motion_standstill()) {
+        printf("[SMC_API] ConfigHomingAllEx 机器运动中 (程序/点动/手轮/回零/抬升), 禁止修改\n");
         return -1;
     }
     if (auto_on_init != 0 && auto_on_init != 1) {
@@ -2235,7 +2333,9 @@ int SMC_ConfigHomingAllEx(const char *order_letters, int auto_on_init)
             HomingAxisCfg_t *cfg = &g_homing_cfg.axis[idx];
             cfg->enabled            = 1;
             cfg->method             = 35;
-            cfg->search_speed_mm_s  = 10.0;
+            /* 默认 10 mm/s, 但不得超过该轴 max_speed (m35 运动块不钳制) */
+            cfg->search_speed_mm_s  = (g_axis[idx].max_speed > 0.0 && g_axis[idx].max_speed < 10.0)
+                                    ? g_axis[idx].max_speed : 10.0;
             cfg->creep_speed_mm_s   = 1.0;
             cfg->direction          = 1;
             cfg->timeout_ms         = 10000;

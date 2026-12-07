@@ -18,6 +18,7 @@
  *    路径 = 环境变量 SMC_MACHINE_PROFILE, 默认 "./machine_profile.ini"。
  *    首次运行无文件 → 用编译期默认档案 (前期实机开发测试值);
  *    第一次运行期参数变更时自动生成完整档案文件 (self-bootstrap)。
+ *    这条自举只给 sim / 诊断工具: 实机内核 (kernel_init_hw) 缺文件拒绝启动。
  *    备份/恢复 = 复制该文件 (等价 Fanuc 参数输出/输入)。
  *
  *  生效级语义 (与 OPC UA 契约 §10 对齐):
@@ -60,7 +61,8 @@ extern "C" {
 
 /* ---- 审计事件 code (source = SOURCE_CONFIG, 见 event_logger.h 分段表) ---- */
 #define PS_EV_LOAD_OK        0x0001   /* profile 文件加载成功 */
-#define PS_EV_LOAD_FALLBACK  0x0002   /* 加载失败回退编译期默认 */
+#define PS_EV_LOAD_FALLBACK  0x0002   /* 加载失败回退编译期默认; value: 0=文件缺失
+                                        * 1=解析失败 2=不可读 3=实机缺文件拒启 */
 #define PS_EV_CHANGE         0x0003   /* 参数变更审计 (old→new) */
 #define PS_EV_REJECT         0x0004   /* 参数被拒 (校验/闸门) */
 #define PS_EV_SAVE           0x0005   /* 档案落盘 */
@@ -129,7 +131,7 @@ typedef struct {
     double lift_speed_mm_s;
     int    auto_on_alarm;
     /* 回零全局 */
-    char   homing_order[16];              /* "ZXYBC" */
+    char   homing_order[16];              /* "ZXYBC"; 档案未显式给出时按已配置轴过滤 */
     int    auto_on_init;
     /* 激光互锁规则表 (立即级, P0-2 2026-09-09): count=0 = 内核默认 6 路链 */
     int    laser_il_count;                /* 0..PS_LASER_IL_MAX */
@@ -190,8 +192,13 @@ int param_store_apply_limits(void);
 const MachineProfile_t *param_store_get(void);
 
 /* @Context: Non-RealTime (kernel_init_hw, SMC_Config* 应用之前)
- * @return 0=校验通过; -1=A 级存在未填项 (调用方必须拒绝启动)。
- *         B 级 (动力学/运动学未填) 仅打印警告, apply 侧跳过。 */
+ * @Thread-Safety: Requires atomic operations or lock-free design.
+ *   g_ps_mutex 串行化影子读写; 本函数只读影子。
+ * @return 0=校验通过; -1=A 级未填或不合法 (调用方必须拒绝启动)。
+ *         A 级 = 拓扑 / 当量 / 软限位 / SafeLiftZ / 轴动力学整组 / 回零顺序一致性
+ *         (顺序中的轴须已配置且 homing_enable=1, 否则 SMC_ConfigHomingAllEx 会把
+ *         该轴按内置默认值强制使能)。
+ *         B 级 (运动学四项未填齐, 绝对式轴未启用软限位) 仅打印警告, apply 侧跳过。 */
 int param_store_check(void);
 
 /* @Context: Non-RealTime (OPC UA SaveProfile / notify 写入即存路径)
@@ -204,8 +211,16 @@ int param_store_save(void);
 int  param_store_dirty(void);
 void param_store_mark_saved(void);
 
+/* 2026-12-07: 最近一次档案落盘 (写入即存或显式 save) 是否遇到 I/O 失败。
+ * 供 OPC UA 配置方法回生效码 3 ("运行值已生效但未存档, 重启后回退")。
+ * sim 默认路径按设计拒写, 不算失败。
+ * @Context: Non-RealTime Background Thread
+ * @return 1=最近一次落盘 I/O 失败; 0=最近一次落盘成功 */
+int  param_store_save_failed(void);
+
 /* 运行期写档案不走 SMC (ppu 重启级语义): OPC UA handler 直接调。
- * @return 0=已更新+落盘; -1=轴不存在; -2=sim 拒绝; -3=I/O 失败 */
+ * @return 0=已更新+落盘; -1=轴不存在或 sim 拒绝落盘; -2=I/O 失败;
+ *         -4=ppu 非有限正数 */
 int param_store_set_axis_ppu(char axis_letter, double ppu);
 
 /* =====================================================================
