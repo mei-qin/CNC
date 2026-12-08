@@ -37,6 +37,95 @@
 #define PS_LINE_BUF   256
 #define PS_PATH_BUF   512
 
+/* ---- 注释保留 (2026-12-07) ----
+ * 档案是"写入即存 + 整份重写", 人工写的语义说明 (哪些值是开发测试值、哪些必须实测)
+ * 一旦被覆盖就永久丢失。重写时把旧文件里"紧邻各 section 头之前的注释块"原样搬回,
+ * 文件头注释同样保留。规则:
+ *   · 第一个 section 之前的【第一块】注释 = 文件头 (替换自动生成的 3 行头)
+ *   · 紧邻某个 section 头的那一块注释 = 该 section 的说明 (同名 section 复用)
+ *   · section 之间的孤立注释块 (后面跟着空行又跟另一块) 只保留紧邻 header 的那块
+ *   · key=value 之后的行内注释与文件末尾的注释不保留 (解析层无法可靠归位) */
+static char *ps_trim(char *s);   /* 定义在下方, ps_cmt_load 需要 */
+
+#define PS_CMT_SEC_MAX    20     /* 1 general + AXIS_NUM(8) + 11 全局节 */
+#define PS_CMT_LINE_MAX   24     /* 每个 section 最多保留的注释行数 */
+#define PS_CMT_TEXT_MAX   160    /* 单行最大长度 */
+#define PS_CMT_NAME_MAX   32
+
+typedef struct {
+    char name[PS_CMT_NAME_MAX];
+    int  n;
+    char line[PS_CMT_LINE_MAX][PS_CMT_TEXT_MAX];
+} PsCmtBlock;
+
+typedef struct {
+    PsCmtBlock header;                  /* 第一个 section 之前的首块注释 */
+    PsCmtBlock sec[PS_CMT_SEC_MAX];     /* 各 section 的说明块 */
+    int        n;
+} PsComments;
+
+static void ps_cmt_push(PsCmtBlock *b, const char *s)
+{
+    if (b->n >= PS_CMT_LINE_MAX) return;
+    snprintf(b->line[b->n++], PS_CMT_TEXT_MAX, "%.*s", PS_CMT_TEXT_MAX - 1, s);
+}
+
+static void ps_cmt_load(PsComments *c, const char *path)
+{
+    memset(c, 0, sizeof(*c));
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[PS_LINE_BUF];
+    char cur[PS_CMT_LINE_MAX][PS_CMT_TEXT_MAX];
+    int  cur_n = 0, header_done = 0, seen_section = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char *s = ps_trim(line);
+        if (*s == ';' || *s == '#') {
+            if (cur_n < PS_CMT_LINE_MAX)
+                snprintf(cur[cur_n++], PS_CMT_TEXT_MAX, "%.*s", PS_CMT_TEXT_MAX - 1, s);
+            continue;
+        }
+        if (*s == '\0') {   /* 空行: 收束当前块 */
+            if (cur_n && !seen_section && !header_done) {
+                for (int i = 0; i < cur_n; ++i) ps_cmt_push(&c->header, cur[i]);
+                header_done = 1;
+            }
+            cur_n = 0;      /* section 之间的孤立块丢弃, 只留紧邻 header 的那块 */
+            continue;
+        }
+        if (*s == '[') {
+            char *close = strchr(s, ']');
+            if (!close) { cur_n = 0; continue; }
+            *close = '\0';
+            const char *name = ps_trim(s + 1);
+            if (!seen_section && !header_done && cur_n) {   /* 无空行分隔的头注释 */
+                for (int i = 0; i < cur_n; ++i) ps_cmt_push(&c->header, cur[i]);
+                header_done = 1;
+                cur_n = 0;
+            }
+            if (c->n < PS_CMT_SEC_MAX) {
+                PsCmtBlock *b = &c->sec[c->n++];
+                snprintf(b->name, sizeof(b->name), "%s", name);
+                for (int i = 0; i < cur_n; ++i) ps_cmt_push(b, cur[i]);
+            }
+            seen_section = 1;
+            cur_n = 0;
+            continue;
+        }
+        cur_n = 0;          /* key=value: 其后的注释属于行内注释, 不保留 */
+    }
+    fclose(fp);
+}
+
+static void ps_cmt_emit(FILE *fp, const PsComments *c, const char *name)
+{
+    for (int i = 0; i < c->n; ++i) {
+        if (strcmp(c->sec[i].name, name) != 0) continue;
+        for (int k = 0; k < c->sec[i].n; ++k) fprintf(fp, "%s\n", c->sec[i].line[k]);
+        return;
+    }
+}
+
 /* ---- 全局状态 ---- */
 static MachineProfile_t g_profile;          /* 影子档案 (mutex 保护) */
 static pthread_mutex_t  g_ps_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -884,16 +973,27 @@ static int ps_write_file(const MachineProfile_t *p)
     char tmp[PS_PATH_BUF + 8];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
+    /* 注释保留 (2026-12-07): 先把旧档案的注释块读进来, 写时原样搬回。
+     * 调用方持 g_ps_mutex (ps_save_locked 是唯一出口), 故静态缓冲安全。 */
+    static PsComments cmt;
+    ps_cmt_load(&cmt, path);
+
     FILE *fp = fopen(tmp, "w");
     if (!fp) {
         printf("[param_store] 打开 %s 失败: %s\n", tmp, strerror(errno));
         return -2;
     }
 
-    fprintf(fp, "; SMC machine profile v%d — 机床参数档案 (IBN)\n", PS_PROFILE_VERSION);
-    fprintf(fp, "; rpc_server 自动生成/更新; 手工修改后重启进程生效\n");
-    fprintf(fp, "; 备份/恢复 = 复制本文件\n\n");
+    if (cmt.header.n > 0) {
+        for (int i = 0; i < cmt.header.n; ++i) fprintf(fp, "%s\n", cmt.header.line[i]);
+        fprintf(fp, "\n");
+    } else {
+        fprintf(fp, "; SMC machine profile v%d — 机床参数档案 (IBN)\n", PS_PROFILE_VERSION);
+        fprintf(fp, "; rpc_server 自动生成/更新; 手工修改后重启进程生效\n");
+        fprintf(fp, "; 备份/恢复 = 复制本文件\n\n");
+    }
 
+    ps_cmt_emit(fp, &cmt, "general");
     fprintf(fp, "[general]\n");
     fprintf(fp, "version=%d\n", PS_PROFILE_VERSION);
     fprintf(fp, "axis_order=");
@@ -901,9 +1001,14 @@ static int ps_write_file(const MachineProfile_t *p)
         fprintf(fp, "%s%s", (i ? "," : ""), p->axis_order[i]);
     fprintf(fp, "\n\n");
 
-    for (int i = 0; i < p->axis_count && i < AXIS_NUM; i++)
+    for (int i = 0; i < p->axis_count && i < AXIS_NUM; i++) {
+        char sec[PS_CMT_NAME_MAX];
+        snprintf(sec, sizeof(sec), "axis.%s", p->axis_order[i]);
+        ps_cmt_emit(fp, &cmt, sec);
         ps_write_axis_block(fp, p, i);
+    }
 
+    ps_cmt_emit(fp, &cmt, "kinematics");
     fprintf(fp, "[kinematics]\n");
     fprintf(fp, "tool_len=%.6f\n", p->tool_len);
     fprintf(fp, "pivot_x=%.6f\n",  p->pivot_x);
@@ -911,18 +1016,22 @@ static int ps_write_file(const MachineProfile_t *p)
     fprintf(fp, "pivot_z=%.6f\n",  p->pivot_z);
     fprintf(fp, "singularity_rmax=%.6f\n", p->singularity_rmax);
     fprintf(fp, "chain_order=%d\n", p->chain_order);
+    ps_cmt_emit(fp, &cmt, "planner");
     fprintf(fp, "\n[planner]\n");
     fprintf(fp, "corner_tolerance=%.6f\n",   p->corner_tolerance);
     fprintf(fp, "max_centripetal_acc=%.6f\n", p->max_centripetal_acc);
+    ps_cmt_emit(fp, &cmt, "safelift");
     fprintf(fp, "\n[safelift]\n");
     fprintf(fp, "safe_z_mm=%.6f\n",      p->safe_z_mm);
     fprintf(fp, "lift_speed_mm_s=%.6f\n", p->lift_speed_mm_s);
     fprintf(fp, "auto_on_alarm=%d\n",    p->auto_on_alarm);
+    ps_cmt_emit(fp, &cmt, "homing");
     fprintf(fp, "\n[homing]\n");
     fprintf(fp, "order=%s\n",        p->homing_order);
     fprintf(fp, "auto_on_init=%d\n", p->auto_on_init);
 
     /* P0-2 (2026-09-09): 激光互锁规则表 (count=0 不写 bit/mask 对) */
+    ps_cmt_emit(fp, &cmt, "laser_interlock");
     fprintf(fp, "\n[laser_interlock]\n");
     fprintf(fp, "count=%d\n", p->laser_il_count);
     for (int i = 0; i < p->laser_il_count && i < PS_LASER_IL_MAX; i++) {
@@ -931,6 +1040,7 @@ static int ps_write_file(const MachineProfile_t *p)
     }
 
     /* P0-4a (2026-09-10): 激光 I/O 端子 PDO 布局 */
+    ps_cmt_emit(fp, &cmt, "laser_io");
     fprintf(fp, "\n[laser_io]\n");
     fprintf(fp, "di_byte_off=%d\n", p->laser_io_di_off);
     fprintf(fp, "di_bytes=%d\n",    p->laser_io_di_bytes);
@@ -940,6 +1050,7 @@ static int ps_write_file(const MachineProfile_t *p)
     fprintf(fp, "ao_stride=%d\n",   p->laser_io_ao_stride);
 
     /* P1.5-1 (2026-09-14): 外围 AI 通道 */
+    ps_cmt_emit(fp, &cmt, "periph_ai");
     fprintf(fp, "\n[periph_ai]\n");
     fprintf(fp, "slave=%d\n",    p->periph_ai_slave);
     fprintf(fp, "byte_off=%d\n", p->periph_ai_off);
@@ -949,6 +1060,7 @@ static int ps_write_file(const MachineProfile_t *p)
         fprintf(fp, "fs_%d=%.6f\n", i, p->periph_ai_fs[i]);
 
     /* P0-4a: EtherCAT 期望拓扑 (count=0 不写 vendor/product 对) */
+    ps_cmt_emit(fp, &cmt, "ecat_topo");
     fprintf(fp, "\n[ecat_topo]\n");
     fprintf(fp, "count=%d\n", p->ecat_topo_count);
     for (int i = 0; i < p->ecat_topo_count && i < PS_ECAT_TOPO_MAX; i++) {
@@ -957,6 +1069,7 @@ static int ps_write_file(const MachineProfile_t *p)
     }
 
     /* Phase 1 (2026-11-23): 机械轴限位输入来源 (cfg!=0 才写, 三元组必齐) */
+    ps_cmt_emit(fp, &cmt, "limit_src");
     fprintf(fp, "\n[limit_src]\n");
     for (int i = 0; i < p->axis_count && i < AXIS_NUM; i++) {
         for (int d = 0; d < 2; d++) {
@@ -985,6 +1098,7 @@ static int ps_write_file(const MachineProfile_t *p)
     }
 
     /* MPG 手轮 (2026-12-02) */
+    ps_cmt_emit(fp, &cmt, "mpg");
     fprintf(fp, "\n[mpg]\n");
     fprintf(fp, "enable=%d\n",           p->mpg_enable);
     fprintf(fp, "vel_mode=%d\n",         p->mpg_vel_mode);
@@ -1000,6 +1114,28 @@ static int ps_write_file(const MachineProfile_t *p)
         return -2;
     }
     if (fclose(fp) != 0) { unlink(tmp); return -2; }
+
+    /* 2026-12-07: 覆盖前留一份滚动备份, 改错可回滚 (param_store 是"写入即存、无历史",
+     * 现场改错参数后没有别的退路)。只保留一份 .bak 避免长期运行堆积; 备份是 best-effort,
+     * 失败不影响本次落盘 (旧文件在 rename 之前一直完好)。 */
+    {
+        FILE *old = fopen(path, "rb");
+        if (old) {
+            char bak[PS_PATH_BUF + 8];
+            snprintf(bak, sizeof(bak), "%s.bak", path);
+            FILE *bf = fopen(bak, "wb");
+            if (bf) {
+                char cp[4096];
+                size_t n;
+                int bad = 0;
+                while ((n = fread(cp, 1, sizeof(cp), old)) > 0)
+                    if (fwrite(cp, 1, n, bf) != n) { bad = 1; break; }
+                if (fclose(bf) != 0) bad = 1;
+                if (bad) printf("[param_store] 备份 %s 失败 (本次落盘继续)\n", bak);
+            }
+            fclose(old);
+        }
+    }
 
     if (rename(tmp, path) != 0) {
         printf("[param_store] rename %s→%s 失败: %s\n", tmp, path, strerror(errno));
@@ -1431,6 +1567,35 @@ void param_store_notify_planner(double tol, double acc)
     snprintf(msg, sizeof(msg), "planner: tol %.4f->%.4f acc=%.1f", old_t, tol, acc);
     EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE,
                      (int32_t)(tol * 10000.0), msg);
+}
+
+/* 2026-12-07: --init-profile 用 — 期望拓扑表 (bring-up 校验, 防 slave_id 按位置漂移)。
+ * 与其余 notify 同款: 值未变则完全 no-op, 变了才落盘 + 审计。 */
+void param_store_notify_ecat_topo(const uint32_t *vendor, const uint32_t *product, int count)
+{
+    if (count < 0) count = 0;
+    if (count > PS_ECAT_TOPO_MAX) count = PS_ECAT_TOPO_MAX;
+    if (count > 0 && (!vendor || !product)) return;
+
+    pthread_mutex_lock(&g_ps_mutex);
+    if (!g_profile.loaded) { pthread_mutex_unlock(&g_ps_mutex); return; }
+    int changed = (g_profile.ecat_topo_count != count);
+    for (int i = 0; i < count && !changed; i++) {
+        if (g_profile.ecat_topo_vendor[i] != vendor[i]
+            || g_profile.ecat_topo_product[i] != product[i]) changed = 1;
+    }
+    if (!changed) { pthread_mutex_unlock(&g_ps_mutex); return; }
+    g_profile.ecat_topo_count = count;
+    for (int i = 0; i < count; i++) {
+        g_profile.ecat_topo_vendor[i]  = vendor[i];
+        g_profile.ecat_topo_product[i] = product[i];
+    }
+    ps_commit_change();
+    pthread_mutex_unlock(&g_ps_mutex);
+
+    char msg[SMC_EVENT_MSG_LEN];
+    snprintf(msg, sizeof(msg), "ecat_topo: %d stations", count);
+    EventLogger_Push(SEVERITY_INFO, SOURCE_CONFIG, PS_EV_CHANGE, count, msg);
 }
 
 void param_store_notify_kinematics(double tool, double px, double py, double pz)

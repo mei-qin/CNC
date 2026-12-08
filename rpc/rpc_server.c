@@ -1671,6 +1671,11 @@ static int kernel_init(const char *iface)
     PreviewStreamer_Init();
 
     /* 2. 默认轴拓扑 — MoveControl 启动后通过 RPC 覆盖 */
+    /* 2026-12-07: 本路径不读档案 — 拓扑/PPU/动力学/软限位全是硬编码编译期默认,
+     * 尤其 Y 被写死为双驱(主3/从4)。需要与现场档案一致请用 `hw` 参数
+     * (kernel_init_hw: 读档案 → A 级校验 → apply), 否则"sim 能跑、实机不行"。 */
+    printf("[rpc_server] 提示: 未带 hw 参数 → 不读机床档案, 使用硬编码默认拓扑"
+           "(X=5 Y=双驱3+4 Z=6 C=1 B=2); 需要档案一致请加 hw\n");
     SMC_ConfigAxisTopology("X", 0, 5, 0);
     SMC_ConfigAxisTopology("Y", 1, 3, 4);
     SMC_ConfigAxisTopology("Z", 0, 6, 0);
@@ -1775,11 +1780,21 @@ int main(int argc, char *argv[])
         }
         return gl10_probe(argv[2]);
     }
+    /* 2026-12-07: 实机档案自助初始化 — 只枚举总线, 不使能伺服/不起 RT。
+     * 解决死锁: 实机缺档案 → kernel_init_hw 拒启 → "首次变更自动生成"永远触发不了。 */
+    if (argc >= 2 && strcmp(argv[1], "--init-profile") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --init-profile IFACE\n", argv[0]);
+            return 2;
+        }
+        return profile_init(argv[2]);
+    }
     /* Misplaced diagnostic options must never fall through to servo startup. */
     for (int i = 1; i < argc; ++i)
         if (argv[i][0] == '-') return 2;
     if (argc < 2) {
         printf("      %s --gl10-diag IFACE     (GL10 static input commissioning)\n", argv[0]);
+        printf("      %s --init-profile IFACE  (首次上电: 枚举总线并生成机床档案)\n", argv[0]);
         printf("用法: sudo %s <EtherCAT网卡名|sim> [hw]\n", argv[0]);
         printf("      sudo %s sim                 (纯软件仿真, 无硬件)\n", argv[0]);
         printf("      sudo %s enp6s0              (实机, sim 默认参数, 调试用)\n", argv[0]);

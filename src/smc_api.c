@@ -521,6 +521,27 @@ static int smc_motion_standstill(void)
         && !g_interpolator.mpg_active;
 }
 
+/* 2026-12-08: 静止判定的"第一条阻塞原因"。原先各配置接口只打印"机器运动中",
+ * 操作员无法区分是程序在跑、队列未清(暂停残留)、回零、Z 抬升、点动还是手轮。
+ * 返回 NULL = 允许修改。
+ * @Context: Non-RealTime Background Thread (API 线程)
+ * @Safe: 只读标志位, 无锁。 */
+static const char *smc_standstill_blocker(int *piIndex)
+{
+    /* 提示语同时进 EventLogger (SMC_EVENT_MSG_LEN=64 字节), 所以保持简短。
+     * piIndex 输出 0..5, 供拒绝码 (-11 - index) 细分, 让上位机直接显示原因。 */
+    if (g_parser_ctrl.is_running) { *piIndex = 0; return "程序运行中"; }
+    if (!is_trajectory_finished()) { *piIndex = 1; return "轨迹未完成(队列/暂停)"; }
+    if (!(g_interpolator.homing_state == 0 || g_interpolator.homing_state == 3))
+        { *piIndex = 2; return "回零进行中"; }
+    if (g_interpolator.safe_lift_state != 0) { *piIndex = 3; return "Z抬升进行中"; }
+    if (atomic_load_explicit(&g_interpolator.jog_active_req, memory_order_acquire) != 0)
+        { *piIndex = 4; return "点动进行中"; }
+    if (g_interpolator.mpg_active) { *piIndex = 5; return "手轮控制中"; }
+    *piIndex = -1;
+    return NULL;
+}
+
 // @Context: Non-RealTime Background Thread（仅初始化阶段或停机重配置时调用）
 // @Thread-Safety: Requires atomic operations or lock-free design.
 //                 写入 g_axis[] 和 g_axis_map[]；机器运动中（程序/点动/手轮/回零/抬升）
@@ -661,13 +682,21 @@ int SMC_ConfigSoftLimit(char axis_letter, int enable, double neg_limit_mm, doubl
                          "soft limit rejected: neg must be < pos and finite");
         return -1;
     }
-    if (!smc_motion_standstill()) {
-        printf("[SMC_API] ConfigSoftLimit %c: 运动中, 拒绝修改\n",
-               toupper((unsigned char)axis_letter));
-        EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT,
-                         toupper((unsigned char)axis_letter),
-                         "soft limit rejected: machine is moving");
-        return -1;
+    {
+        int iBlocker = -1;
+        const char *Blocker = smc_standstill_blocker(&iBlocker);
+        if (Blocker) {
+            printf("[SMC_API] ConfigSoftLimit %c: 拒绝修改 — %s\n",
+                   toupper((unsigned char)axis_letter), Blocker);
+            char msg[SMC_EVENT_MSG_LEN];
+            snprintf(msg, sizeof(msg), "soft limit rejected: %s", Blocker);
+            EventLogger_Push(SEVERITY_WARN, SOURCE_CONFIG, PS_EV_REJECT,
+                             toupper((unsigned char)axis_letter), msg);
+            /* -11..-16: 细分"未静止"拒绝码 (0=程序运行中 1=轨迹未完成 2=回零
+             * 3=Z抬升 4=点动 5=手轮), 经 cfg_rc 透传到 OPC UA 生效码, 上位机据此
+             * 直接显示原因, 不必回看控制器终端。 */
+            return -11 - iBlocker;
+        }
     }
     AxisCtrl_t *a=&g_axis[idx];
     if(enable && a->ref_type==1 && atomic_load(&a->home_offset_anchored)){

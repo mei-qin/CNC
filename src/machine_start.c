@@ -101,8 +101,18 @@ int kernel_init_hw(const char *iface, int (*approve)(void))
      *    测试值), 只有 sim / 诊断工具可以带着它继续。cnc_test 入口已有同款
      *    闸门 (main.c), rpc_server 入口此前没有。 */
     if (!g_sim_mode && access(param_store_path(), R_OK) != 0) {
-        fprintf(stderr, "[CNC][hw] 实机档案缺失或不可读: %s, 拒绝启动\n",
-                param_store_path());
+        /* 2026-12-07: 默认路径相对当前工作目录解析, 开机自启/systemd 换 CWD 时最容易
+         * 误判"档案缺失"。报错里给出绝对路径与可操作提示。 */
+        char abs[1024];
+        const char *p = param_store_path();
+        char cwd[512];
+        if (p[0] == '/') snprintf(abs, sizeof(abs), "%s", p);
+        else if (getcwd(cwd, sizeof(cwd))) snprintf(abs, sizeof(abs), "%s/%s", cwd, p);
+        else snprintf(abs, sizeof(abs), "%s", p);
+        fprintf(stderr, "[CNC][hw] 实机档案缺失或不可读: %s, 拒绝启动\n"
+                        "[CNC][hw] 提示: 默认路径相对当前工作目录解析; 开机自启请用 "
+                        "SMC_MACHINE_PROFILE 指定绝对路径, 或先用 --init-profile 生成\n",
+                abs);
         EventLogger_Push(SEVERITY_FATAL, SOURCE_CONFIG, PS_EV_LOAD_FALLBACK, 3,
                          "profile missing on real machine, startup aborted");
         return -1;
@@ -335,5 +345,120 @@ int kernel_init_hw(const char *iface, int (*approve)(void))
     printf("[CNC][hw] 内核就绪 (实机参数档案)\n");
 
     puts("[hw] 请核对各轴 G53 参考状态和 G54 工件零点");
+    return 0;
+}
+
+/* =====================================================================
+ *  profile_init —— 实机档案自助初始化 (--init-profile, 2026-12-07)
+ *
+ *  解决死锁: 实机缺档案 → kernel_init_hw 拒启 → 进程进不去 → param_store 的
+ *  "首次变更自动生成" 永远触发不了。本入口只枚举总线 (不使能伺服 / 不进 OP /
+ *  不起 RT 线程), 把"编译期默认 + 实测拓扑"写成一份档案, 之后正常启动即可。
+ *
+ *  刻意不做的事 (猜错会撞机, 必须人工核对):
+ *    · 不猜 轴↔站 映射: [axis.*] 的 master_id/slave_id 沿用档案/默认值
+ *    · 不猜 pulse_per_unit / max_speed / max_acc / max_dec / soft_limit_*
+ *    · 不写 [limit_src]: 未配置 = 无越程保护, 必须现场接线后人工填
+ * ===================================================================== */
+// @Context: Non-RealTime (独立工具进程, 不创建 RT 线程)
+// @Safe: SOEM 枚举 + 文件 I/O 均允许。
+int profile_init(const char *iface)
+{
+    static ecx_contextt bus;   /* 专用上下文: 不碰 ecat_core 的 ctx, 绝不起 RT */
+    uint32_t vendor[PS_ECAT_TOPO_MAX], product[PS_ECAT_TOPO_MAX];
+    int n = 0;
+
+    /* 缺文件 → 编译期默认 (load 返回 0); 显式损坏 → -1, 此时不能覆盖, 让人先修 */
+    if (param_store_load() != 0) {
+        fprintf(stderr, "[init-profile] 现有档案损坏或不可读, 请先删除/修复后再运行\n");
+        return 1;
+    }
+    if (!ecx_init(&bus, iface)) {
+        fprintf(stderr, "[init-profile] 无法打开 EtherCAT 网卡 %s\n", iface);
+        return 1;
+    }
+    if (ecx_config_init(&bus) <= 0) {
+        fprintf(stderr, "[init-profile] 总线枚举失败 (从站未上电 / 接线 / 网卡选错?)\n");
+        ecx_close(&bus);
+        return 1;
+    }
+    for (int i = 1; i <= bus.slavecount && n < PS_ECAT_TOPO_MAX; ++i) {
+        ec_slavet *s = &bus.slavelist[i];
+        printf("[init-profile] station=%d vendor=%08X product=%08X revision=%08X %s\n",
+               i, (unsigned)s->eep_man, (unsigned)s->eep_id, (unsigned)s->eep_rev, s->name);
+        vendor[n]  = s->eep_man;
+        product[n] = s->eep_id;
+        n++;
+    }
+    ecx_close(&bus);
+    if (!n) {
+        fprintf(stderr, "[init-profile] 未发现任何从站\n");
+        return 1;
+    }
+
+    param_store_notify_ecat_topo(vendor, product, n);   /* 写入即存 */
+    if (param_store_save() != 0)
+        fprintf(stderr, "[init-profile] 落盘失败 (权限/磁盘?), 请检查 %s 的写权限\n",
+                param_store_path());
+
+    printf("\n[init-profile] 已写入 %d 站期望拓扑, 档案: %s\n", n, param_store_path());
+
+    /* ---- 双驱交叉校验 + 候选提示 (2026-12-07) ----
+     * 主流做法 (LinuxCNC gantrykins / Siemens MD37100 / Fanuc Tandem / TwinCAT
+     * P-AXIS-00070) 一律是"参数显式声明主从 + 启动校验", 没有自动识别 ——
+     * 从站无法自证归属, 猜错会扭龙门。故此处只做校验与提示, 绝不自动写 is_dual。 */
+    {
+        const MachineProfile_t *hw = param_store_get();
+        int declared_pairs = 0;
+        if (hw) {
+            for (int i = 0; i < hw->axis_count && i < AXIS_NUM; ++i) {
+                if (hw->ax[i].is_dual != 1) continue;
+                const int m = hw->ax[i].master_id, s = hw->ax[i].slave_id;
+                const char *name = hw->axis_order[i];
+                declared_pairs++;
+                if (m < 1 || m > n || s < 1 || s > n) {
+                    printf("[init-profile] ✗ %s 轴声明双驱 主%d/从%d, 但总线上只有 %d 站\n",
+                           name, m, s, n);
+                } else if (vendor[m - 1] != vendor[s - 1] || product[m - 1] != product[s - 1]) {
+                    printf("[init-profile] ✗ %s 轴声明双驱 主%d/从%d, 但两站型号不同 "
+                           "(%08X/%08X vs %08X/%08X) — 请核对\n",
+                           name, m, s, vendor[m - 1], product[m - 1],
+                           vendor[s - 1], product[s - 1]);
+                } else {
+                    printf("[init-profile] ✓ %s 轴双驱 主%d/从%d 与实测拓扑一致 (%08X/%08X)\n",
+                           name, m, s, vendor[m - 1], product[m - 1]);
+                }
+            }
+        }
+        /* 候选提示: 站号相邻 + 同型号, 且尚未被任何轴声明为双驱对 */
+        for (int i = 0; i + 1 < n; ++i) {
+            if (vendor[i] != vendor[i + 1] || product[i] != product[i + 1]) continue;
+            int taken = 0;
+            if (hw) {
+                for (int a = 0; a < hw->axis_count && a < AXIS_NUM; ++a) {
+                    if (hw->ax[a].is_dual != 1) continue;
+                    if ((hw->ax[a].master_id == i + 1 && hw->ax[a].slave_id == i + 2)
+                        || (hw->ax[a].master_id == i + 2 && hw->ax[a].slave_id == i + 1))
+                        taken = 1;
+                }
+            }
+            if (taken) continue;
+            printf("[init-profile] ? 站 %d 与站 %d 同型号且站号相邻, 可能是双驱主从对\n",
+                   i + 1, i + 2);
+            printf("[init-profile]   若确认, 请人工在档案中写 (本工具不自动写, 猜错会扭龙门):\n");
+            printf("[init-profile]     [axis.<X>] is_dual=1 master_id=%d slave_id=%d\n",
+                   i + 1, i + 2);
+        }
+        if (!declared_pairs)
+            printf("[init-profile] 提示: 档案未声明任何双驱轴 (is_dual=1)。若本机有龙门,\n"
+                   "[init-profile]       漏配会让从站被当独立轴 → 扭龙门, 必须人工声明。\n");
+    }
+
+    printf("[init-profile] ⚠ 上机前必须人工核对 (本工具不猜, 猜错会撞机):\n");
+    printf("  1. [axis.*] master_id/slave_id 是否与上面站号一致 (双驱轴需主+从两个站)\n");
+    printf("  2. [axis.*] pulse_per_unit / max_speed / max_acc / max_dec 是否为实机值\n");
+    printf("  3. [axis.*] soft_limit_* 是否为实测行程 (未启用则由硬限位兜底)\n");
+    printf("  4. [kinematics] tool_len / pivot_* 是否为实测 (未填齐则 RTCP 不可用)\n");
+    printf("  5. [limit_src] 硬限位来源: 本工具不写, 未配置 = 无越程保护\n");
     return 0;
 }

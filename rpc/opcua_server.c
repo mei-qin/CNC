@@ -191,6 +191,7 @@ typedef enum {
     OV_CFG_HOME_TIMEOUT,     /* 每轴 Int32: 超时 ms */
     OV_CFG_HOMING_ORDER,     /* String: 回零顺序, 如 "ZXYBC"; 空串 = 未配置 */
     OV_CFG_HOMING_AUTO_INIT, /* Int32: 1 = 上电自动回零 */
+    OV_CFG_KIN_APPLIED,      /* Boolean: [kinematics] 四项齐全且已应用 (false = RTCP 不可用) */
     OV_KIND_COUNT
 } OpcVarKind;
 
@@ -1222,6 +1223,20 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
         sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
         break;
     }
+    case OV_CFG_KIN_APPLIED: {
+        /* 2026-12-07: 区分"运动学未配置"与"配置了但读不到"。
+         * machine_start.c 的 apply 条件是四项全部非哨兵 (tool_len/pivot_x/y/z);
+         * 哨兵未填即整组跳过 → ToolLen/Pivot* 读到的是内核默认而非档案值, 上位机
+         * 必须据此显示"未配置 (RTCP 不可用)"而不是把内核默认当成现场值。 */
+        const MachineProfile_t *hw = param_store_get();
+        UA_Boolean v = (UA_Boolean)(hw != NULL
+                                    && hw->tool_len != PS_TODO_D
+                                    && hw->pivot_x != PS_TODO_D
+                                    && hw->pivot_y != PS_TODO_D
+                                    && hw->pivot_z != PS_TODO_D);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
 
     default: {
         value->hasStatus = true;
@@ -1746,6 +1761,9 @@ static int opcua_is_config_kind(uint8_t kind)
 // @Safe: Math functions, blocking, and I/O are allowed.
 static UA_Int32 cfg_rc(int smc_rc)
 {
+    /* 2026-12-08: 保留负向细分拒绝码 (-11..-16 = 机器未静止的具体原因),
+     * 让上位机能把"为什么被拒"直接显示给操作员; 其余非零仍归 -1。 */
+    if (smc_rc < 0) return (UA_Int32)smc_rc;
     if (smc_rc != 0) return -1;
     return param_store_save_failed() ? 3 : 0;
 }
@@ -2357,6 +2375,8 @@ static void build_config_nodes(UA_Server *s, const UA_NodeId ns_cnc)
     /* 契约 §18.1 (2026-12-06 落地): 回零顺序与上电自动回零, 读运行值 */
     add_var(s, "Config.HomingOrder",      ns_cfg, "HomingOrder",      &UA_TYPES[UA_TYPES_STRING].typeId,   OV_CFG_HOMING_ORDER, -1, false, -1);
     add_var(s, "Config.HomingAutoOnInit", ns_cfg, "HomingAutoOnInit", &UA_TYPES[UA_TYPES_INT32].typeId,    OV_CFG_HOMING_AUTO_INIT, -1, false, -1);
+    /* 运动学是否已应用: false 时 ToolLen/Pivot* 是内核默认而非档案值 (RTCP 不可用) */
+    add_var(s, "Config.KinematicsApplied", ns_cfg, "KinematicsApplied", &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_CFG_KIN_APPLIED, -1, false, -1);
 
     /* ---- 每轴配置变量 (按 g_axis_map 拓扑动态, 仿 build_axis_nodes) ---- */
     static const struct {

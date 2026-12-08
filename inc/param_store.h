@@ -248,6 +248,12 @@ void param_store_notify_homing_all(const char *order, int auto_on_init);
 /* MPG 手轮 (2026-12-02): SMC_MpgConfigure 钩子 — vel_mode/accel_fraction 写入即存 */
 void param_store_notify_mpg(int vel_mode, double accel_fraction);
 
+/* 2026-12-07: --init-profile 工具用 — 写入 EtherCAT 期望拓扑表 (bring-up 校验)。
+ * count=0 = 清空 (不校验); vendor/product 为 NULL 时只改 count。写入即存。
+ * @Context: Non-RealTime (启动工具, 不起 RT)
+ * @Safe: mutex + tmp/rename 落盘 */
+void param_store_notify_ecat_topo(const uint32_t *vendor, const uint32_t *product, int count);
+
 /* 参考点 (2026-12-03): SMC_SetReference 钩子 — 生效零位 (每从站) 写入即存 + 审计。
  * 未用到的从站位传 PS_TODO_I。
  * @return 0=已存或无变化, -1=sim 拒绝落盘 (影子已更新), -2=I/O 失败, -3=轴不在档案中 */

@@ -180,6 +180,10 @@ static int legacy_sim(char **argv)
     // ==========================================
     // 2. 硬件拓扑配置（字母化 API，底层自动分配房间号）
     // ==========================================
+    // 2026-12-07: 本路径不读档案的拓扑/PPU/动力学 (只 param_store_apply_limits 生效),
+    // Y 被写死为双驱(主3/从4)。需要与现场档案一致请用 `sim hw` (kernel_init_hw)。
+    printf("[cnc_test] 提示: 未带 hw 参数 → 拓扑/PPU/动力学为硬编码默认"
+           "(X=5 Y=双驱3+4 Z=6 C=1 B=2); 需要档案一致请用 `sim hw`\n");
     SMC_ConfigAxisTopology("X", 0, 5, 0);
     SMC_ConfigAxisTopology("Y", 1, 3, 4); // Y轴双驱 (主站3, 从站4)
     SMC_ConfigAxisTopology("Z", 0, 6, 0);
