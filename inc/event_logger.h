@@ -108,6 +108,10 @@ extern "C" {
  *                    回零/安全抬升/设工件零点; 2026-12-03)
  *            0x004D 参考已设置 SetReference (INFO, value=轴 idx) / 0x004E SetReference 被拒 (WARN)
  *            0x004F MPG 目标被挡: 已在软限位外 (WARN, value=轴 idx, 2026-12-03)
+ *            0x0070 手轮模拟会话开始 (INFO, RT 会话沿) / 0x0071 手轮模拟会话结束 (INFO, RT 收尾)
+ *            0x0072 手轮模拟已到可倒退范围的地面 (INFO) / 0x0073 手轮模拟历史环溢出 (INFO)
+ *            0x0074 手轮模拟收尾受阻 (WARN, value=等待 ms; parser 等 RT 清模式位超时)
+ *                    (手轮模拟 2026-12-08: 沿程序路径的手轮连续跟随与原路倒退)
  * RT=2:       0x0024 软限位越界 (ALARM, value=轴 idx; 每周期后备检查, 仅程序插补期间边沿触发;
  *                    与 PARSER 0x0024 同号便于检索, 2026-12-03)
  * CONFIG=7:  0x0001 profile 加载成功 / 0x0002 加载失败回退默认 / 0x0003 参数变更审计

@@ -1538,6 +1538,54 @@ static int handle_client_request(int client_fd)
         break;
     }
 
+    /* ===== 手轮模拟 (2026-12-08): 0x0095 开始 / 0x0096 结束 / 0x0097 自动前进后退 /
+     *       0x0098 配置 / 0x0099 状态 ===== */
+    case SMC_CMD_HW_VERIFY_START: {
+        SmcHwVerifyStartRes *res = (SmcHwVerifyStartRes *)resp_buf;
+        res->ret_code = SMC_HwVerifyStart();
+        printf("[rpc] HwVerifyStart ret=%d\n", res->ret_code);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcHwVerifyStartRes);
+        break;
+    }
+    case SMC_CMD_HW_VERIFY_STOP: {
+        SmcHwVerifyStopRes *res = (SmcHwVerifyStopRes *)resp_buf;
+        res->ret_code = SMC_HwVerifyStop();
+        printf("[rpc] HwVerifyStop ret=%d\n", res->ret_code);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcHwVerifyStopRes);
+        break;
+    }
+    case SMC_CMD_HW_VERIFY_RUN: {
+        if (req_hdr.data_len < sizeof(SmcHwVerifyRunReq)) {
+            res_hdr.err_code = SMC_ERR_PARAM; break;
+        }
+        SmcHwVerifyRunReq *req = (SmcHwVerifyRunReq *)payload;
+        SmcHwVerifyRunRes *res = (SmcHwVerifyRunRes *)resp_buf;
+        res->ret_code = SMC_HwVerifyRun((int)req->direction, req->speed_mm_s);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcHwVerifyRunRes);
+        break;
+    }
+    case SMC_CMD_HW_VERIFY_CONFIG: {
+        if (req_hdr.data_len < sizeof(SmcHwVerifyConfigReq)) {
+            res_hdr.err_code = SMC_ERR_PARAM; break;
+        }
+        SmcHwVerifyConfigReq *req = (SmcHwVerifyConfigReq *)payload;
+        SmcHwVerifyConfigRes *res = (SmcHwVerifyConfigRes *)resp_buf;
+        res->ret_code = SMC_HwVerifyConfig(req->max_speed_mm_s);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcHwVerifyConfigRes);
+        break;
+    }
+    case SMC_CMD_HW_VERIFY_STATUS: {
+        SmcHwVerifyStatusRes *res = (SmcHwVerifyStatusRes *)resp_buf;
+        res->ret_code = SMC_HwVerifyStatus(res);
+        res_hdr.err_code = SMC_OK;
+        resp_payload_len = sizeof(SmcHwVerifyStatusRes);
+        break;
+    }
+
     /* ===== 参考点 (2026-12-03): 0x0092 设置 (标定 / 参考丢失后重新采纳) / 0x0093 查询 ===== */
     case SMC_CMD_SET_REFERENCE: {
         if (req_hdr.data_len < sizeof(SmcSetReferenceReq)) {

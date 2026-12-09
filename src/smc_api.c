@@ -230,6 +230,10 @@ static void *sim_boot_fault_clear_fn(void *arg)
     return NULL;
 }
 
+/* 手轮模拟: RT 状态 + 历史环 (约 4MB BSS)。RT 单写者 (ecat_core.c rt_hwsim_*),
+ * 这里只是单一定义点 (与 g_safe_lift_cfg 同模式)。 */
+HwSimRt_t g_hwsim;
+
 // ================== 系统管理 ==================
 int SMC_InitAndStart(const char *netif_name)
 {
@@ -274,6 +278,9 @@ int SMC_InitAndStart(const char *netif_name)
     g_interpolator.jog_direction         = 0;
     g_interpolator.jog_speed_mm_s        = 0.0;
     g_interpolator.jog_step_mm           = 0.0;
+
+    // 手轮模拟 (2026-12-08): RT 状态与历史环归零 + 默认最高速度 (必须在 RT 线程启动前)
+    hwsim_rt_init();
 
     // sim 模式: sim_drive 必须在 RT 线程启动前初始化好
     // 否则 RT 主循环进入 dorun==1 后立即调 sim_drive_get_sw 会读到 cia_state=0,
@@ -1221,6 +1228,13 @@ int SMC_RunLoadedProgram(void) {
     if (overtravel_locked()) return -1;
     if (g_parser_ctrl.is_running) return -2;
 
+    // 手轮模拟 (2026-12-08): 上一轮会话尚未被 RT 收尾 (模式位仍置) 时不得启动 —
+    // 否则新程序的段会与手轮历史/倒退状态纠缠。
+    if (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) {
+        printf("[SMC_API] RunLoadedProgram: 手轮模拟会话尚未收尾, 拒绝启动\n");
+        return -2;
+    }
+
     // 伺服门控 (2026-11-27): 程序运动是多轴联动, 要求全部已配置轴使能就绪。
     // 返回 -4: 有轴未就绪 (故障锁存 / 握手中 / 总线故障), 可读原因见事件流 MANUAL 0x0046。
     if (!g_all_axis_op_ready) {
@@ -2166,6 +2180,11 @@ int SMC_SafeLiftZ(void)
                                 memory_order_acquire) == 0) {
         smc_reject_unreferenced(g_safe_lift_cfg.z_axis_idx,
                                 "safe lift rejected: Z not referenced");
+        return -1;
+    }
+    /* 手轮模拟会话中拒绝 (2026-12-08): 抬升会改写指令位置, 与沿程序路径走的手轮历史冲突 */
+    if (g_parser_ctrl.hw_verify) {
+        printf("[SMC_API] SafeLiftZ: 手轮模拟进行中, 拒绝\n");
         return -1;
     }
     if (!g_safe_lift_cfg.enabled) {
@@ -3122,10 +3141,12 @@ int SMC_MpgInject(char axis_letter, int32_t delta, double scale_mm, int enable)
         return 0;
     }
 
-    /* 闸门与 JOG_START 同序: 模式互斥 → 伺服就绪 */
+    /* 闸门与 JOG_START 同序: 模式互斥 → 伺服就绪。
+     * 手轮模拟会话中放行 (2026-12-08): 此刻 parser 在运行, 单轴点动仍被 RT 的 is_running
+     * 闸门挡住, 注入的格数只喂给沿程序路径的手轮模拟 (wheel_counts)。 */
     if ((g_interpolator.homing_state != 0 && g_interpolator.homing_state != 3)
         || g_interpolator.safe_lift_state != 0
-        || g_parser_ctrl.is_running
+        || (g_parser_ctrl.is_running && !g_parser_ctrl.hw_verify)
         || atomic_load_explicit(&g_interpolator.jog_active_req,
                                 memory_order_acquire) != 0) {
         EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, 0x004B, idx,
@@ -3142,6 +3163,7 @@ int SMC_MpgInject(char axis_letter, int32_t delta, double scale_mm, int enable)
     /* 互斥锁内读改写 (read_current 已释放锁, 这里 commit 串行化最终写回;
      * 多 RPC 并发注入各自 read-modify-commit, 短临界区可接受) */
     s.counts[idx] += delta;
+    s.wheel_counts += delta;     /* 与轴选无关的累计格数: 手轮模拟据此沿程序路径走 */
     s.active_axis  = (char)toupper((unsigned char)axis_letter);
     s.enabled      = 1;
     s.device_state = MPG_DEV_VIRTUAL;   /* USB 在线时由 USB 线程改写回 MPG_DEV_USB */
@@ -3200,6 +3222,127 @@ int SMC_MpgStatus(SmcMpgStatusRes *out)
         double dv = g_axis[j].max_acc * g_interpolator.mpg_accel_frac * 0.001;
         out->vel_mm_s = (double)g_interpolator.mpg_vel_n * dv * 1000.0;
     }
+    return 0;
+}
+
+// ================== 手轮模拟 (2026-12-08): 开始 / 结束 / 自动前进后退 / 配置 / 状态 ==================
+// 语义与并发模型见 inc/axis_cfg.h HWSIM 段: 会话意图经 g_parser_ctrl.hw_verify 传给 RT,
+// 模式位 SMC_MODE_HW_VERIFY 由 RT 在会话沿上同步 (非实时不直接写)。
+
+// @Context: Non-RealTime Background Thread (RPC client thread)
+// @Safe: 仅读全局状态 + printf, 无阻塞。
+// @Thread-Safety: is_running=0 门控下启动; hw_verify 先置 1 再调 SMC_RunLoadedProgram
+//   (它最后才置 is_running=1), 保证 RT 看到会话意图时程序尚未开始按时间消费队列。
+int SMC_HwVerifyStart(void) {
+    if (g_parser_ctrl.is_running || g_parser_ctrl.hw_verify) return -2;
+    if (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) {
+        printf("[SMC_API] HwVerifyStart: 上一轮手轮模拟尚未收尾, 拒绝\n");
+        return -2;
+    }
+    if (atomic_load_explicit(&g_interpolator.jog_active_req, memory_order_acquire) != 0) {
+        printf("[SMC_API] HwVerifyStart: 点动进行中, 拒绝\n");
+        return -2;
+    }
+    if (g_interpolator.safe_lift_state != 0) {
+        printf("[SMC_API] HwVerifyStart: 安全抬升进行中, 拒绝\n");
+        return -2;
+    }
+    /* 工艺输出必须已全关: 模拟期间 PDO 出口强制关断, 结束后按原模态恢复 —
+     * 开始前就开着的输出, 结束时会"自己又亮起来" */
+    if (g_laser_rt.enable || g_laser_rt.shutter || g_laser_rt.gas_select != 0
+        || g_laser_rt.gas_pressure_bar > 0.0
+        || g_interpolator.spindle_mode_rt != 0 || g_interpolator.coolant_state_rt != 0) {
+        printf("[SMC_API] HwVerifyStart: 激光/主轴/冷却/气体仍在输出, 请先关闭\n");
+        return -6;
+    }
+
+    g_parser_ctrl.hw_park = 0;
+    g_parser_ctrl.hw_verify = 1;
+    int rc = SMC_RunLoadedProgram();
+    if (rc != 0) {
+        g_parser_ctrl.hw_verify = 0;
+        return rc;
+    }
+    printf("[SMC_API] HwVerifyStart: 手轮模拟开始 (%s), 转动手轮沿程序路径走\n",
+           g_parser_ctrl.filepath);
+    return 0;
+}
+
+// @Context: Non-RealTime Background Thread (RPC client thread)
+// @Safe: 仅读全局状态 + printf; SMC_StopProgram 恒返回 0。
+// @Thread-Safety: hw_verify 为 int, 与 parser/RT 的读同模式 (x86 读写原子)。
+int SMC_HwVerifyStop(void) {
+    if (!g_parser_ctrl.hw_verify) return -1;
+    if (!g_parser_ctrl.is_running) {
+        g_parser_ctrl.hw_verify = 0;
+        return 0;
+    }
+    if (g_parser_ctrl.hw_park) {
+        /* 已到程序末尾停放: 解除停放, parser 走正常收尾 (队列已空) */
+        g_parser_ctrl.hw_verify = 0;
+        printf("[SMC_API] HwVerifyStop: 末尾停放解除, 程序正常收尾\n");
+        return 0;
+    }
+    printf("[SMC_API] HwVerifyStop: 运行中结束 = 程序 Stop\n");
+    return SMC_StopProgram();
+}
+
+// @Context: Non-RealTime Background Thread (RPC client thread)
+// @Safe: 仅写 g_hwsim 配置字段 + 原子自增。
+// @Thread-Safety: 先写速度/方向, 再 release 自增 auto_seq; RT acquire 读到新序号才取用。
+int SMC_HwVerifyRun(int direction, double speed_mm_s) {
+    if (direction < 0 || direction > 2) return -1;
+    if (!g_parser_ctrl.hw_verify) return -2;
+    if (direction != 0) {
+        if (!(speed_mm_s > 0.0) || !isfinite(speed_mm_s)) return -1;
+        if (speed_mm_s > g_hwsim.max_speed_mm_s) speed_mm_s = g_hwsim.max_speed_mm_s;
+        g_hwsim.auto_speed_mm_s = speed_mm_s;
+    }
+    g_hwsim.auto_dir = direction;
+    atomic_fetch_add_explicit(&g_hwsim.auto_seq, 1u, memory_order_release);
+    return 0;
+}
+
+// @Context: Non-RealTime Background Thread (RPC client thread)
+// @Safe: 参数校验 + 一次 double 写。
+// @Thread-Safety: max_speed_mm_s 对齐 double 写, RT 容忍一拍撕裂 (下次装段才取用)。
+int SMC_HwVerifyConfig(double max_speed_mm_s) {
+    if (!(max_speed_mm_s > 0.0) || !isfinite(max_speed_mm_s) || max_speed_mm_s > 5000.0)
+        return -1;
+    g_hwsim.max_speed_mm_s = max_speed_mm_s;
+    return 0;
+}
+
+// @Context: Non-RealTime Background Thread (RPC client thread)
+// @Safe: 纯读。
+// @Thread-Safety: g_hwsim rt_* 字段 RT 单写者, 此处 best-effort 读 (允许瞬间撕裂, 仅显示)。
+int SMC_HwVerifyStatus(SmcHwVerifyStatusRes *out) {
+    if (!out) return -1;
+    int64_t det = g_hwsim.detents_total;
+    int64_t hc  = g_hwsim.rec;
+    if (det > INT32_MAX) det = INT32_MAX;
+    else if (det < INT32_MIN) det = INT32_MIN;
+    if (hc > INT32_MAX) hc = INT32_MAX;
+
+    out->ret_code       = 0;
+    out->active         = (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) ? 1 : 0;
+    out->state          = (uint8_t)g_hwsim.rt_state;
+    out->parked         = g_parser_ctrl.hw_park ? 1 : 0;
+    out->_pad           = 0;
+    out->flags          = g_hwsim.rt_flags;
+    /* 方向只反映"正在自动走": 租约到期或会话结束后回 0。auto_dir 是非实时写的配置,
+     * 上次按住的方向会一直留着; 上位机见方向非 0 就不做手轮类型识别 (新代 R17578 语义:
+     * 非 0 = 界面动作进行中), 不回 0 会让手轮页卡在"类型未知"。 */
+    out->direction      = (out->active && g_hwsim.auto_lease_ms > 0)
+                             ? g_hwsim.auto_dir : 0;
+    out->detents        = (int32_t)det;
+    out->hist_count     = (int32_t)hc;
+    out->_pad2          = 0;
+    out->path_pos_mm    = g_hwsim.path_pos;
+    out->target_mm      = g_hwsim.target;
+    out->speed_mm_s     = g_interpolator.v_current * 1000.0;
+    out->max_speed_mm_s = g_hwsim.max_speed_mm_s;
+    out->seg_id         = g_interpolator.current_seg_id_rt;
     return 0;
 }
 
@@ -3331,6 +3474,14 @@ int SMC_SetOverride(int feed_pct, int rapid_pct, int spindle_pct,
         return -1;
     }
 
+    /* 手轮模拟 (2026-12-08): 会话中不接受模式位写入 (单段/空运行等与沿路径的手轮跟随
+     * 无关, 且会与 RT 持有的模式位互相覆盖)。倍率旋钮 (mode_mask=0) 不受影响。 */
+    if (mode_mask != 0 && (g_parser_ctrl.hw_verify
+                           || (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY))) {
+        printf("[SMC_API] SetOverride: 手轮模拟会话中, 拒绝模式位写入\n");
+        return -1;
+    }
+
     // feed_override_ratio
     if (feed_pct >= 0) {
         int v = feed_pct;
@@ -3351,9 +3502,13 @@ int SMC_SetOverride(int feed_pct, int rapid_pct, int spindle_pct,
     }
     // mode_flags: mask/value 模式 (与位寄存器同)
     if (mode_mask != 0) {
-        uint16_t cur = g_interpolator.mode_flags;
-        uint16_t new_flags = (cur & ~mode_mask) | (mode_value & mode_mask);
-        g_interpolator.mode_flags = new_flags;
+        /* SMC_MODE_HW_VERIFY 只归 RT: 从 mask 里剔除, 防止这里的读改写抹掉 RT 刚置上的位 */
+        uint16_t safe_mask = (uint16_t)(mode_mask & (uint16_t)~SMC_MODE_HW_VERIFY);
+        if (safe_mask != 0) {
+            uint16_t cur = g_interpolator.mode_flags;
+            uint16_t new_flags = (uint16_t)((cur & ~safe_mask) | (mode_value & safe_mask));
+            g_interpolator.mode_flags = new_flags;
+        }
     }
 
     // 回读 clamp 后实际生效值 (UI 旋钮位置同步用)

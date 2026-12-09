@@ -1144,6 +1144,9 @@ static int api_push_trajectory_impl_inner(double target_pos[AXIS_NUM],
         // 队列满: 释放锁,sleep 1ms 让 RT 消费推进 read_tail
         atomic_flag_clear_explicit(&g_cmd_queue.queue_spinlock, memory_order_release);
         if (!dorun || atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire)==1) return -1;
+        /* 手轮模拟会话 (2026-12-08): 机器由手轮驱动, 队列满时可能长期不腾出空位 —
+         * 必须响应中止, 否则 Stop 永远到不了解析器的退出路径 */
+        if (g_parser_ctrl.hw_verify && g_parser_ctrl.abort_request) return -1;
         osal_usleep(1000);
     }
 
@@ -1351,6 +1354,15 @@ int api_push_mcode(int m_code, double s_value, double p_value, double q_value, d
         return -1;
     }
     if(!g_all_axis_op_ready) return -1;
+
+    /* 手轮模拟会话 (2026-12-08): M 段不入队 — 不输出、不等待。模态簿记 (g_state) 已由
+     * parser 完成, 这里只拦物理段; 与下方断点续切跳段早返回同模式。 */
+    if (g_parser_ctrl.hw_verify) return 0;
+
+    /* LoadProgram 预览模式 (P0-b v2): 与运动段一致 — 只解析结构, 不入队 ("RT 不消费")。
+     * 2026-12-08 修复: 此前 M 段在预览期照常入队并被 RT 执行 — 主轴/冷却/激光在"加载"
+     * 时就输出, 且要等完所有 M 等待才能启动程序。 */
+    if (g_parser_ctrl.program_mode == PROGRAM_MODE_PREVIEW) return 0;
 
     // ---- 断点续切 Phase 1 (2026-09-08): 跳段期间物理 M 码不重放 ----
     // SEARCH 全程 / RUN 的 line<target 区间: 模态已由 parser 更新 g_state,

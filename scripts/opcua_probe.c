@@ -969,7 +969,6 @@ int main(int argc, char *argv[])
                 { "SetHoming speed -1 -> -1",          "X", 35, -1.0,  1, 10000 },
                 { "SetHoming speed > max_speed -> -1", "X", 35, 1e9,   1, 10000 },
                 { "SetHoming unknown axis Q -> -1",    "Q", 35, 12.5,  1, 10000 },
-                { "SetHoming method 1 -> -1",          "X",  1, 12.5,  1, 10000 },
                 { "SetHoming direction 0 -> -1",       "X", 35, 12.5,  0, 10000 },
             };
             for (size_t i = 0; i < sizeof(neg) / sizeof(neg[0]); i++) {
@@ -979,6 +978,12 @@ int main(int argc, char *argv[])
                 snprintf(buf, sizeof(buf), "rc=%d (expect -1)", rch);
                 check(cok == 0 && rch == -1, neg[i].name, buf);
             }
+            /* method 1-19 当前不支持: SMC_ConfigHomingParams 约定返回 -3 (2026-12-08 起
+             * cfg_rc 透传负向细分码, 此前被归并成 -1) */
+            rch = 99;
+            cok = call_set_homing(client, "X", 1, 12.5, 1, 10000, &rch);
+            snprintf(buf, sizeof(buf), "rc=%d (expect -3)", rch);
+            check(cok == 0 && rch == -3, "SetHoming method 1 -> -3 (unsupported)", buf);
             int32_t to2 = 0;
             read_int(client, "CNC.Config.Axis.X.HomeDirection", &dir2);
             read_int(client, "CNC.Config.Axis.X.HomeTimeoutMs", &to2);
@@ -990,9 +995,10 @@ int main(int argc, char *argv[])
             check(cok == 0 && rch == -1, "SetHomingOrder(\"\") -> -1", buf);
             cok = call_set_homing_order(client, "ZQ", -1, &rch);
             read_string(client, "CNC.Config.HomingOrder", back_order, sizeof(back_order));
-            snprintf(buf, sizeof(buf), "rc=%d order=\"%s\" (expect -1 / ZXYBC)", rch, back_order);
-            check(cok == 0 && rch == -1 && strcmp(back_order, "ZXYBC") == 0,
-                  "SetHomingOrder(\"ZQ\") -> -1, order intact", buf);
+            /* SMC_ConfigHomingAllEx 约定: -2 = 含未配置的轴 (Q), 原顺序保持不变 */
+            snprintf(buf, sizeof(buf), "rc=%d order=\"%s\" (expect -2 / ZXYBC)", rch, back_order);
+            check(cok == 0 && rch == -2 && strcmp(back_order, "ZXYBC") == 0,
+                  "SetHomingOrder(\"ZQ\") -> -2 (unconfigured axis), order intact", buf);
 
             /* 恢复原值。没有"取消配置"接口: 原未启用的轴恢复后仍为已启用 (方法 35 / 轴最大速度)。 */
             if (getenv("OPCUA_PROBE_KEEP")) {
@@ -1466,6 +1472,184 @@ int main(int argc, char *argv[])
             check(iok == 1 && fabs(x1 - target) < 0.05 && dev == 1,
                   "Mpg.Inject(X +0.1mm) exact + DeviceState=1", buf);
         }
+    }
+
+    /* ==================== §13b 手轮模拟面 (2026-12-08) ====================
+     * CNC.Mpg.Sim* 8 只读变量 + SimStart/SimStop/SimRun/SimConfig 4 方法。
+     * 端到端: 无会话时 SimRun/SimStop 被拒 → 加载探针程序 → SimStart →
+     * SimRun(前进) 使 SimPos 增长 → SimStop → 会话结束。 */
+    {
+        printf("\n--- §13b handwheel simulation nodes & methods ---\n");
+        UA_Boolean bv = true;
+        int rok = read_bool(client, "CNC.Mpg.SimActive", &bv);
+        snprintf(buf, sizeof(buf), "read=%d active=%d", rok, (int)bv);
+        check(rok == 0 && !bv, "Mpg.SimActive readable, false w/o session", buf);
+
+        int32_t vi = -99;
+        read_int(client, "CNC.Mpg.SimState", &vi);
+        snprintf(buf, sizeof(buf), "state=%d", vi);
+        check(vi == 0, "Mpg.SimState == 0 (OFF) w/o session", buf);
+        read_int(client, "CNC.Mpg.SimFlags", &vi);
+        check(vi == 0, "Mpg.SimFlags Int32 readable", NULL);
+        read_int(client, "CNC.Mpg.SimDirection", &vi);
+        snprintf(buf, sizeof(buf), "dir=%d", vi);
+        check(vi >= 0 && vi <= 2, "Mpg.SimDirection in {0,1,2}", buf);
+        read_int(client, "CNC.Mpg.SimDetents", &vi);
+        check(vi == 0, "Mpg.SimDetents == 0 w/o session", NULL);
+
+        double dv = -1.0;
+        rok = read_double(client, "CNC.Mpg.SimSpeed", &dv);
+        snprintf(buf, sizeof(buf), "read=%d speed=%.4f", rok, dv);
+        check(rok == 0 && dv == 0.0, "Mpg.SimSpeed Double readable", buf);
+        dv = -1.0;
+        rok = read_double(client, "CNC.Mpg.SimPos", &dv);
+        snprintf(buf, sizeof(buf), "read=%d pos=%.6f", rok, dv);
+        check(rok == 0 && dv == 0.0, "Mpg.SimPos Double readable", buf);
+        dv = -1.0;
+        rok = read_double(client, "CNC.Mpg.SimMaxSpeed", &dv);
+        snprintf(buf, sizeof(buf), "read=%d max=%.2f", rok, dv);
+        check(rok == 0 && dv > 0.0, "Mpg.SimMaxSpeed > 0", buf);
+        vi = -99;
+        rok = read_int(client, "CNC.Mpg.SimLastRc", &vi);
+        snprintf(buf, sizeof(buf), "read=%d rc=%d", rok, vi);
+        check(rok == 0, "Mpg.SimLastRc Int32 readable", buf);
+
+        /* 无会话: SimRun / SimStop 被拒 (Boolean false, 协议层成功); 原因码走 SimLastRc */
+        int bval = -1;
+        {
+            UA_Variant in[2];
+            UA_Int32 dir = 1;
+            UA_Double spd = 20.0;
+            UA_Variant_setScalarCopy(&in[0], &dir, &UA_TYPES[UA_TYPES_INT32]);
+            UA_Variant_setScalarCopy(&in[1], &spd, &UA_TYPES[UA_TYPES_DOUBLE]);
+            int crok = call_method_bool_args(client, "CNC.Mpg", "CNC.Mpg.SimRun", 2, in, &bval);
+            UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
+            snprintf(buf, sizeof(buf), "call=%d out=%d", crok, bval);
+            check(crok == 0 && bval == 0, "SimRun w/o session -> false", buf);
+            vi = 99;
+            read_int(client, "CNC.Mpg.SimLastRc", &vi);
+            snprintf(buf, sizeof(buf), "SimLastRc=%d (expect -2 = 无会话)", vi);
+            check(vi == -2, "SimLastRc after SimRun w/o session == -2", buf);
+        }
+        bval = -1;
+        call_method_bool_out(client, "CNC.Mpg", "CNC.Mpg.SimStop", &bval);
+        check(bval == 0, "SimStop w/o session -> false", NULL);
+        vi = 99;
+        read_int(client, "CNC.Mpg.SimLastRc", &vi);
+        snprintf(buf, sizeof(buf), "SimLastRc=%d (expect -1 = 无会话)", vi);
+        check(vi == -1, "SimLastRc after SimStop w/o session == -1", buf);
+
+        /* SimConfig(50) → true 且 MaxSpeed 回读 50; 非法值 0 → false; 恢复 25 */
+        {
+            UA_Variant in[1];
+            UA_Double ms = 50.0;
+            UA_Variant_setScalarCopy(&in[0], &ms, &UA_TYPES[UA_TYPES_DOUBLE]);
+            int crok = call_method_bool_args(client, "CNC.Mpg", "CNC.Mpg.SimConfig", 1, in, &bval);
+            UA_Variant_clear(&in[0]);
+            snprintf(buf, sizeof(buf), "call=%d out=%d", crok, bval);
+            check(crok == 0 && bval == 1, "SimConfig(50) -> true", buf);
+            dv = -1.0;
+            read_double(client, "CNC.Mpg.SimMaxSpeed", &dv);
+            snprintf(buf, sizeof(buf), "max=%.2f", dv);
+            check(fabs(dv - 50.0) < 1e-9, "Mpg.SimMaxSpeed -> 50", buf);
+            ms = 0.0;
+            UA_Variant_setScalarCopy(&in[0], &ms, &UA_TYPES[UA_TYPES_DOUBLE]);
+            call_method_bool_args(client, "CNC.Mpg", "CNC.Mpg.SimConfig", 1, in, &bval);
+            UA_Variant_clear(&in[0]);
+            check(bval == 0, "SimConfig(0) -> false", NULL);
+            vi = 99;
+            read_int(client, "CNC.Mpg.SimLastRc", &vi);
+            snprintf(buf, sizeof(buf), "SimLastRc=%d (expect -1 = 参数非法)", vi);
+            check(vi == -1, "SimLastRc after SimConfig(0) == -1", buf);
+            ms = 25.0;
+            UA_Variant_setScalarCopy(&in[0], &ms, &UA_TYPES[UA_TYPES_DOUBLE]);
+            call_method_bool_args(client, "CNC.Mpg", "CNC.Mpg.SimConfig", 1, in, &bval);
+            UA_Variant_clear(&in[0]);
+        }
+
+        /* 加载探针程序 (等预览解析完成) → 开始手轮模拟 */
+        {
+            UA_NodeId o = UA_NODEID_STRING(1, (char *)"CNC.Program");
+            UA_NodeId m = UA_NODEID_STRING(1, (char *)"CNC.Program.Load");
+            UA_Variant in[1];
+            UA_String path = UA_STRING(PROBE_NC_PATH);
+            UA_Variant_setScalarCopy(&in[0], &path, &UA_TYPES[UA_TYPES_STRING]);
+            size_t out_sz = 0;
+            UA_Variant *out = NULL;
+            UA_StatusCode sc = UA_Client_call(client, o, m, 1, in, &out_sz, &out);
+            UA_Variant_clear(&in[0]);
+            int load_ok = 0;
+            if (sc == UA_STATUSCODE_GOOD && out_sz > 0 &&
+                UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BOOLEAN]))
+                load_ok = (*(UA_Boolean *)out[0].data) != 0;
+            if (out) UA_Array_delete(out, out_sz, &UA_TYPES[UA_TYPES_VARIANT]);
+            check(load_ok, "Program.Load before SimStart", NULL);
+            usleep(500000);   /* 预览解析 (M 段不入队, 无 M 等待) */
+        }
+        check(call_bool_method(client, "CNC.Mpg", "CNC.Mpg.SimStart") == 0,
+              "SimStart -> true", NULL);
+        int active = 0;
+        for (int i = 0; i < 40 && !active; i++) {
+            usleep(50000);
+            read_bool(client, "CNC.Mpg.SimActive", &bv);
+            active = bv ? 1 : 0;
+        }
+        snprintf(buf, sizeof(buf), "active=%d", active);
+        check(active, "Mpg.SimActive -> true after SimStart", buf);
+        vi = 99;
+        read_int(client, "CNC.Mpg.SimLastRc", &vi);
+        snprintf(buf, sizeof(buf), "SimLastRc=%d", vi);
+        check(vi == 0, "SimLastRc == 0 after successful SimStart", buf);
+        /* 会话中再次 SimStart → false, 原因码 -2 (上一轮会话尚未收尾) */
+        bval = -1;
+        call_method_bool_out(client, "CNC.Mpg", "CNC.Mpg.SimStart", &bval);
+        vi = 99;
+        read_int(client, "CNC.Mpg.SimLastRc", &vi);
+        snprintf(buf, sizeof(buf), "out=%d SimLastRc=%d (expect 0 / -2)", bval, vi);
+        check(bval == 0 && vi == -2, "SimStart during session -> false, SimLastRc == -2", buf);
+
+        /* 自动前进 (租约 500ms, 周期续租): 路径位置应增长 */
+        int moved = 0;
+        double pos = 0.0;
+        for (int i = 0; i < 20 && !moved; i++) {
+            UA_Variant in[2];
+            UA_Int32 dir = 1;
+            UA_Double spd = 20.0;
+            UA_Variant_setScalarCopy(&in[0], &dir, &UA_TYPES[UA_TYPES_INT32]);
+            UA_Variant_setScalarCopy(&in[1], &spd, &UA_TYPES[UA_TYPES_DOUBLE]);
+            call_method_bool_args(client, "CNC.Mpg", "CNC.Mpg.SimRun", 2, in, &bval);
+            UA_Variant_clear(&in[0]); UA_Variant_clear(&in[1]);
+            usleep(100000);
+            read_double(client, "CNC.Mpg.SimPos", &pos);
+            if (pos > 0.0) moved = 1;
+        }
+        snprintf(buf, sizeof(buf), "SimPos=%.4f", pos);
+        check(moved, "SimPos increases after SimRun(1, 20)", buf);
+        int32_t stt = -1;
+        read_int(client, "CNC.Mpg.SimState", &stt);
+        snprintf(buf, sizeof(buf), "state=%d", stt);
+        check(stt >= 1 && stt <= 4, "Mpg.SimState in session {1..4}", buf);
+
+        check(call_bool_method(client, "CNC.Mpg", "CNC.Mpg.SimStop") == 0,
+              "SimStop -> true", NULL);
+        int inactive = 0;
+        for (int i = 0; i < 80 && !inactive; i++) {
+            usleep(50000);
+            read_bool(client, "CNC.Mpg.SimActive", &bv);
+            inactive = bv ? 0 : 1;
+        }
+        snprintf(buf, sizeof(buf), "active=%d", !inactive);
+        check(inactive, "Mpg.SimActive -> false after SimStop", buf);
+        /* 最后一次 SimRun 是方向 1 且未再发停止: 会话结束后方向必须回 0
+         * (上位机见方向非 0 不做手轮类型识别) */
+        vi = 99;
+        read_int(client, "CNC.Mpg.SimDirection", &vi);
+        snprintf(buf, sizeof(buf), "SimDirection=%d (expect 0)", vi);
+        check(vi == 0, "Mpg.SimDirection -> 0 after SimStop", buf);
+        usleep(300000);   /* 程序收尾 */
+        bval = -1;
+        call_method_bool_out(client, "CNC.Mpg", "CNC.Mpg.SimStop", &bval);
+        check(bval == 0, "SimStop again (no session) -> false", NULL);
     }
 
     UA_Client_disconnect(client);

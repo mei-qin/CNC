@@ -137,6 +137,14 @@ typedef struct{
     long   fp_file_mtime;
     double fp_work_offsets[6][AXIS_NUM]; // G54-G59 偏置快照
     double fp_local_offset[AXIS_NUM];    // G52 局部偏置快照
+
+    // ---- 手轮模拟会话 (2026-12-08) ----
+    // hw_verify: SMC_HwVerifyStart 在 is_running=1 之前置 1; 解析器退出路径与 SMC_HwVerifyStop 清 0。
+    //            读者: RT (rt_hwsim_step 据此同步 SMC_MODE_HW_VERIFY 模式位)、api_push_mcode、parser。
+    // hw_park:   parser 在 M30/M02 或文件尾等待关闭模拟期间置 1 (RT 据此判定"已到路径末端")。
+    // 均为 int, 与 is_running 同模式 (x86 int 读写原子)。
+    int hw_verify;
+    int hw_park;
 }ParserControl_t;
 
 #define PROGRAM_MODE_RUN     0   // SMC_RunGCodeFile / SMC_RunLoadedProgram 路径

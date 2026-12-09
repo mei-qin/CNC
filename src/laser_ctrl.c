@@ -396,6 +396,22 @@ void laser_rt_flush_pdos(void)
     if (g_sim_mode) return;
     if (g_laser_cfg.do_slave_id < 0) return;
 
+    /* 手轮模拟 (2026-12-08): 会话期间工艺输出全关 — 模拟只看轨迹, 主轴/冷却/激光/气体
+     * 一律不出力。只在 PDO 出口加闸, 不改 g_laser_rt 状态字段 (会话结束即恢复原模态);
+     * 报警灯位保留 (emergency_kill 时的唯一有效输出)。
+     * @Danger: 仅位运算 + 4 次常量参数的硬件写, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC. */
+    if (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) {
+        uint16_t do_off = g_laser_rt.emergency_kill
+                        ? (uint16_t)(1u << g_laser_cfg.bit_alarm_lamp) : 0;
+        laser_hw_write_do(g_laser_cfg.do_slave_id, do_off);
+        if (g_laser_cfg.ao_slave_id >= 0) {
+            laser_hw_write_ao(g_laser_cfg.ao_slave_id, g_laser_cfg.ch_ao_power,    0);
+            laser_hw_write_ao(g_laser_cfg.ao_slave_id, g_laser_cfg.ch_ao_freq,     0);
+            laser_hw_write_ao(g_laser_cfg.ao_slave_id, g_laser_cfg.ch_ao_pressure, 0);
+        }
+        return;
+    }
+
     // 1. DO 输出: 16-bit 组合
     // can_emit: 激光使能且未急停 — 控制 enable DO + AO 输出
     int can_emit = (g_laser_rt.enable && !g_laser_rt.emergency_kill);

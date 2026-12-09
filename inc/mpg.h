@@ -33,6 +33,9 @@
 typedef struct {
     _Atomic uint32_t seq;          /* seqlock: 奇=写入中, 偶=稳定 */
     int32_t  counts[AXIS_NUM];     /* 每轴独立累计计数 (增量语义由消费方基线差分) */
+    int32_t  wheel_counts;         /* 与轴选无关的手轮累计格数 (2026-12-08 手轮模拟用):
+                                      只要有手轮增量就累加 (轴选 OFF / Lead 档也计),
+                                      虚拟注入同步累加; RT rt_hwsim_step 基线差分消费 */
     int8_t   active_axis;          /* 0=无轴选, 否则轴字母 ('X'..'B') */
     uint8_t  enabled;              /* 软使能; 0→RT 不消费新计数 (基线仍更新) */
     uint8_t  vel_mode;             /* 0 位置模式 (计数=位移) 1 速度模式 (限积压) */

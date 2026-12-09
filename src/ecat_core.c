@@ -22,6 +22,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <sched.h>      /* sched_setscheduler / sched_yield */
+#include <string.h>     /* memset: hwsim_rt_init */
 
 /************************ 全局变量定义（SOEM+实时控制相关） ************************/
 // SOEM核心变量
@@ -231,8 +232,11 @@ void ec_sync(int64 reftime,int64 cycletime,int64 *offsettime){
 //
 // 关键修复 (阶段 1-A): case 7 末态 v_now = v_end (而非硬编码 0.0),
 //   保证跨段瞬间速度连续 (v_end_A = v_start_B by planner 反向扫描)。
+// 2026-12-08 手轮模拟: 本体改为 rt_scurve_eval, 支持虚拟时间倒走 (reverse=1, 相位回退);
+//   rt_resolve_scurve_step 保留为正向包装, 前向消费环的调用方式与行为不变。
 // ====================================================================
-static inline void rt_resolve_scurve_step(double eff_scale)
+static inline void rt_scurve_eval(int reverse, double v_scale,
+                                  double *v_prof_out, double *s_out)
 {
     double t = g_interpolator.virtual_time_ms;
     double s = 0.0;
@@ -256,6 +260,17 @@ static inline void rt_resolve_scurve_step(double eff_scale)
             phase++;
             _T_next = T_arr[phase];
         } while (phase < 7 && t > _T_next);
+    } else if (reverse && t < _T_curr && phase > 1) {
+        // 手轮模拟倒退: 虚拟时间递减 → 相位回退 (与上式对称)
+        const double T_arr[8] = {0.0, g_interpolator.T1, g_interpolator.T2,
+                                 g_interpolator.T3, g_interpolator.T4,
+                                 g_interpolator.T5, g_interpolator.T6,
+                                 g_interpolator.T7};
+        do {
+            _T_next = _T_curr;
+            phase--;
+            _T_curr = T_arr[phase - 1];
+        } while (phase > 1 && t < _T_curr);
     }
 
     g_interpolator.current_phase = phase;
@@ -298,8 +313,9 @@ static inline void rt_resolve_scurve_step(double eff_scale)
             break;
         case 7:
         default:
-            if (t >= _T_next) {
+            if (!reverse && t >= _T_next) {
                 // 段末态: s = total_distance, v_now = v_end (阶段 1-A 修复)
+                // (倒退时 t==T7 是刚装入的段起点状态, 必须走下方解析式, 不得清 is_moving)
                 s = g_interpolator.total_distance;
                 v_now = g_interpolator.v_end;
                 g_interpolator.is_moving = 0;
@@ -332,8 +348,18 @@ static inline void rt_resolve_scurve_step(double eff_scale)
     //   (代码注释 line 740 明确标注 v_current = "物理瞬时速度"). 正常加工 eff_scale=1.0, 行为不变.
     if (phase != 4) {
         if (v_now < 0.0) v_now = 0.0;
-        g_interpolator.v_current = v_now * eff_scale;
+        g_interpolator.v_current = v_now * v_scale;
     }
+    if (v_prof_out) *v_prof_out = (phase == 4) ? g_interpolator.v3 : v_now;
+    if (s_out) *s_out = s;
+}
+
+/* @Context: 1ms Hard-RT Thread (ecat_thread_rt 内部)
+ * @Danger: NO BLOCKING, NO MATH.H (sqrt/acos/pow), NO PRINTF, NO MALLOC.
+ * 正向消费环的解析入口: 行为与拆分前逐位一致 (reverse=0, 不取出参)。 */
+static inline void rt_resolve_scurve_step(double eff_scale)
+{
+    rt_scurve_eval(0, eff_scale, NULL, NULL);
 }
 
 /* F2 (2026-08-28): 报警路径中止 JOG — RT 上下文, 幂等, 仅 JOG 激活时动作。
@@ -640,6 +666,618 @@ static int rt_mpg_step(void)
         I->time_scale        = 1.0;
     }
     return 1;   /* 本拍动过位置: 冻结段消费 */
+}
+
+/* ====================================================================
+ * 手轮模拟 HWSIM (2026-12-08): 沿程序路径的手轮连续跟随 + 原路倒退
+ *
+ * 接管方式: 模式位 SMC_MODE_HW_VERIFY 置位期间, 调用方把 ms_budget 置 0 (前向消费环
+ *   不运行), 本模块用自己的带符号预算遍历队列/历史环:
+ *     前进 = virtual_time_ms 增大                  → rt_scurve_eval(0, ·)
+ *     倒退 = 同一段 virtual_time_ms 从 T7 减回 0  → rt_scurve_eval(1, ·)
+ *   位置永远由 S 曲线绝对解析求得 (红线 #3), 倒退是原路精确回放。
+ *
+ * 速度: 手轮追目标律与 rt_mpg_step 同源 (整数周期速度档数 n, 无 sqrt), 作用在
+ *   "沿路径的长度" 上。律的需求速度 n·dv 经"规划速度钳制"换算成时间比例:
+ *     需求 <= 规划速度 → 比例 = 需求/规划 (实际速度 = n·dv, 加速度 = a_eff)
+ *     需求 >  规划速度 → 比例取满 (跟规划剖面), n 钉在规划可兑现的档数
+ *   所以实际速度 <= min(最高速度, 规划速度), 加速度 <= max(a_eff, 规划加速度)。
+ *
+ * 换向: 误差变号后 n 先减到 0 再反向, 速度自然过零 (LinuxCNC 同款: 停稳才换向)。
+ *
+ * 历史环: 段首次出队时 rt_hwsim_record 记一条; 前进时 cur+1 < rec 走历史重做,
+ *   否则取队列; 倒退取 cur-1。环溢出 → 最老的段不可倒退 (TRUNCATED 标志)。
+ *
+ * 模式位所有权: 只允许本模块置/清。清除条件 = 会话已结束 且 律已静止 且
+ *   (队列为空 或 有清队列/报警待办)。清位时把插补器归零, 停在半段的状态不会
+ *   交给前向消费环 (否则正在倒退的机器会突然按倍率前冲)。
+ * ==================================================================== */
+#define HWSIM_ITER_CAP       64       /* 与前向消费环 RT_ITER_CAP 同值防御 */
+#define HWSIM_VPROF_EPS      1e-9     /* mm/ms: 规划速度低于此值视为静止 */
+
+/* @Context: Non-RealTime (SMC_InitAndStart, RT 线程启动前)
+ * @Safe: memset 静态数组 (约 4MB) + 默认值, 仅初始化阶段调用。
+ * @Thread-Safety: RT 线程启动前或已退出后调用, 与 g_interpolator 字段初始化同条件。 */
+void hwsim_rt_init(void)
+{
+    memset(&g_hwsim, 0, sizeof(g_hwsim));   /* 顺带预热历史环 (进程无 mlockall) */
+    atomic_store_explicit(&g_hwsim.auto_seq, 0, memory_order_relaxed);
+    g_hwsim.max_speed_mm_s = HWSIM_DEF_MAX_SPEED;
+    g_hwsim.cur            = -1;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 仅字段赋值, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 会话状态归零 (不动配置字段与历史环内容)。 */
+static void rt_hwsim_reset(void)
+{
+    HwSimRt_t *W = &g_hwsim;
+    W->rec = 0;
+    W->cur = -1;
+    W->n = 0;
+    W->dv = 1.0;
+    W->dstep = 1.0e-6;
+    W->n_lim = 1;
+    W->v_prof = 0.0;
+    W->path_pos = 0.0;
+    W->target = 0.0;
+    W->wheel_old = 0;
+    W->epoch_seen = 0;
+    W->auto_lease_ms = 0;
+    W->detents_total = 0;
+    W->rt_flags = 0;
+    W->move_dir = 0;
+    W->wheel_seen = 0;
+    W->gate_latched = 0;
+    W->floor_evt = 0;
+    W->cross_dir = 0;
+    W->floor_dem = 0;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 仅字段赋值 + 常量串 EventLogger_Push, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 立即退出会话: 清模式位并把插补器归零。队列被清空 (报警复位 / 程序 Stop) 时也调用 —
+ * 历史环随之失效, 残余会话状态不得留给下一次运动。幂等。 */
+static void rt_hwsim_force_off(void)
+{
+    if (!(g_interpolator.mode_flags & SMC_MODE_HW_VERIFY)) return;
+    rt_hwsim_reset();
+    g_interpolator.mode_flags &= (uint16_t)~SMC_MODE_HW_VERIFY;
+    g_interpolator.is_moving = 0;
+    g_interpolator.v_current = 0.0;
+    g_hwsim.rt_state = HWSIM_STATE_OFF;
+    EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, HWSIM_EV_END, 0,
+                     "hwsim session end");
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 定长结构体字段拷贝 + 一次取模, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 把首次出队的运动段记入历史环。path_off 取前一条的终点 (首条 = 0, 即会话起点)。 */
+static void rt_hwsim_record(const TrajectorySegment_t *seg)
+{
+    HwSimRt_t *W = &g_hwsim;
+    int64_t idx = W->rec;
+    HwSimHist_t *e = &W->hist[idx % HWSIM_HIST_N];
+
+    if (idx > 0) {
+        const HwSimHist_t *prev = &W->hist[(idx - 1) % HWSIM_HIST_N];
+        e->path_off = prev->path_off + prev->total_distance;
+    } else {
+        e->path_off = 0.0;
+    }
+    for (int j = 0; j < AXIS_NUM; j++) {
+        e->start_pos[j]  = g_interpolator.current_pos[j];
+        e->target_pos[j] = seg->target_pos[j];
+        e->dir_vec[j]    = seg->dir_vec[j];
+        e->wcs_offset_snap[j] = seg->wcs_offset_snap[j];
+    }
+    e->total_distance = seg->total_distance;
+    e->T[0] = seg->T1; e->T[1] = seg->T2; e->T[2] = seg->T3; e->T[3] = seg->T4;
+    e->T[4] = seg->T5; e->T[5] = seg->T6; e->T[6] = seg->T7;
+    e->v[0] = seg->v0; e->v[1] = seg->v1; e->v[2] = seg->v2; e->v[3] = seg->v3;
+    e->v[4] = seg->v4; e->v[5] = seg->v5; e->v[6] = seg->v6;
+    e->s[0] = seg->s0; e->s[1] = seg->s1; e->s[2] = seg->s2; e->s[3] = seg->s3;
+    e->s[4] = seg->s4; e->s[5] = seg->s5; e->s[6] = seg->s6;
+    e->j1 = seg->j1; e->a2 = seg->a2; e->j3 = seg->j3;
+    e->j5 = seg->j5; e->a6 = seg->a6; e->j7 = seg->j7;
+    e->v_end = seg->v_end;
+    e->acc   = seg->acc * 1.0e6;          /* mm/ms^2 → mm/s^2 */
+    e->T_total = seg->T_total;
+    e->seg_id  = seg->seg_id;
+    e->line_no = seg->line_no;
+    e->active_wcs     = seg->active_wcs;
+    e->motion_type    = seg->motion_type;
+    e->is_exact_stop  = (uint8_t)(seg->is_exact_stop ? 1 : 0);
+    e->is_tilt_active = (uint8_t)(seg->is_tilt_active ? 1 : 0);
+    for (int k = 0; k < 9; k++) e->wcs_rot_snap[k] = seg->wcs_rot_snap[k];
+
+    W->rec = idx + 1;
+    if (idx >= HWSIM_HIST_N && !(W->rt_flags & HWSIM_FLAG_TRUNCATED)) {
+        W->rt_flags |= HWSIM_FLAG_TRUNCATED;
+        EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, HWSIM_EV_TRUNCATED, 0,
+                         "hwsim history full: older segments cannot be reversed");
+    }
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 字段拷贝 + 两次除法 (除数均有下限), NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 把历史环第 idx 条装入插补器: reverse=0 停在段起点 (vt=0), reverse=1 停在段终点 (vt=T7)。
+ * 装完 is_moving=0, 待预算到来再动。同时按本段规划加速度重算手轮律的 dv/dstep/n_lim,
+ * n 按换段前的实际速度重新量化 (G00/G01 换段不产生速度台阶)。 */
+static void rt_hwsim_load(int64_t idx, int reverse)
+{
+    HwSimRt_t *W = &g_hwsim;
+    const HwSimHist_t *e = &W->hist[idx % HWSIM_HIST_N];
+    Interpolator_t *I = &g_interpolator;
+    double v_prev = (double)W->n * W->dv;      /* 换段前的实际速度 mm/s */
+    int k;
+
+    for (k = 0; k < AXIS_NUM; k++) {
+        I->start_pos[k]  = e->start_pos[k];
+        I->target_pos[k] = e->target_pos[k];
+        I->dir_vec[k]    = e->dir_vec[k];
+    }
+    I->total_distance = e->total_distance;
+    I->T1 = e->T[0]; I->T2 = e->T[1]; I->T3 = e->T[2]; I->T4 = e->T[3];
+    I->T5 = e->T[4]; I->T6 = e->T[5]; I->T7 = e->T[6];
+    I->v0 = e->v[0]; I->v1 = e->v[1]; I->v2 = e->v[2]; I->v3 = e->v[3];
+    I->v4 = e->v[4]; I->v5 = e->v[5]; I->v6 = e->v[6];
+    I->s0 = e->s[0]; I->s1 = e->s[1]; I->s2 = e->s[2]; I->s3 = e->s[3];
+    I->s4 = e->s[4]; I->s5 = e->s[5]; I->s6 = e->s[6];
+    I->j1 = e->j1; I->a2 = e->a2; I->j3 = e->j3;
+    I->j5 = e->j5; I->a6 = e->a6; I->j7 = e->j7;
+    I->v_end = e->v_end;
+    I->acc   = e->acc * 1.0e-6;               /* mm/s^2 → mm/ms^2 (插补器内部单位) */
+    I->current_seg_id_rt            = e->seg_id;
+    I->current_motion_type_rt       = e->motion_type;
+    I->current_seg_is_exact_stop_rt = e->is_exact_stop;
+    I->current_seg_flags_rt         = 0;
+
+    /* WCS/倾斜镜像同步 (与前向消费环装段处同款, g_coord_mgr 这些字段 RT 单写者) */
+    g_coord_mgr.current_coord = e->active_wcs;
+    for (k = 0; k < AXIS_NUM; k++) g_coord_mgr.active_offset[k] = e->wcs_offset_snap[k];
+    g_coord_mgr.active_tilt = e->is_tilt_active;
+    for (k = 0; k < 9; k++) g_coord_mgr.active_tilt_rot[k] = e->wcs_rot_snap[k];
+
+    {
+        double frac = I->mpg_accel_frac;
+        double a_eff, n_lim_f, nq_f;
+        int nq;
+        if (frac < 0.05) frac = 0.05;
+        else if (frac > 1.0) frac = 1.0;
+        a_eff = e->acc * frac;
+        if (!(a_eff > 0.0)) a_eff = 1.0;      /* mm/s^2 下限, dv 恒为正 */
+        W->dv = a_eff * 0.001;
+        W->dstep = W->dv * 0.001;
+        n_lim_f = W->max_speed_mm_s / W->dv;
+        if (!(n_lim_f >= 1.0)) n_lim_f = 1.0;
+        W->n_lim = (int)n_lim_f;
+        nq_f = v_prev / W->dv + ((v_prev >= 0.0) ? 0.5 : -0.5);
+        nq = (int)nq_f;
+        if (nq > W->n_lim) nq = W->n_lim;
+        else if (nq < -W->n_lim) nq = -W->n_lim;
+        W->n = nq;
+    }
+
+    if (reverse) {
+        I->virtual_time_ms = e->T[6];
+        I->current_phase = 7;
+        I->phase_T_curr  = e->T[5];
+        I->phase_T_next  = e->T[6];
+        for (k = 0; k < AXIS_NUM; k++) I->current_pos[k] = e->target_pos[k];
+        W->v_prof = e->v_end;
+    } else {
+        I->virtual_time_ms = 0.0;
+        I->current_phase = 1;
+        I->phase_T_curr  = 0.0;
+        I->phase_T_next  = e->T[0];
+        for (k = 0; k < AXIS_NUM; k++) I->current_pos[k] = e->start_pos[k];
+        W->v_prof = e->v[0];
+    }
+    I->v_current = 0.0;
+    I->is_moving = 0;
+    W->cur = idx;
+    W->cross_dir = 0;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 整段拷贝 (~1KB, 与前向消费环同款) + 原子读写, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 从队列取下一段并记录、装入 (正向)。返回 0 = 已装入; -1 = 暂无可走段 (队列为空或规划
+ * 未释放)。parser 已在末尾停放而队列已空 → 已到路径末端, 前进需求钳在当前位置。 */
+static int rt_hwsim_take_queue(void)
+{
+    HwSimRt_t *W = &g_hwsim;
+
+    for (int guard = 0; guard < 8; guard++) {
+        int head = atomic_load_explicit(&g_cmd_queue.write_head, memory_order_acquire);
+        int tail = atomic_load_explicit(&g_cmd_queue.read_tail, memory_order_acquire);
+        if (head == tail) {
+            if (g_parser_ctrl.hw_park) {
+                W->target = W->path_pos;
+                W->rt_flags |= HWSIM_FLAG_AT_END;   /* 已到路径末端 (状态位, 不发事件) */
+            }
+            return -1;
+        }
+        TrajectorySegment_t *slot = &g_cmd_queue.buffer[tail];
+        if (atomic_load_explicit(&slot->is_ready, memory_order_acquire) != 1) return -1;
+        TrajectorySegment_t seg = *slot;      /* 整段拷出, 与前向消费环同款 */
+        atomic_store_explicit(&g_cmd_queue.read_tail, (tail + 1) % QUEUE_SIZE,
+                              memory_order_release);
+        if (seg.cmd_type == CMD_TYPE_MCODE) continue;   /* 防御: 模拟中 M 段不入队, 出现即丢弃 */
+        rt_hwsim_record(&seg);
+        W->rt_flags &= ~(uint32_t)HWSIM_FLAG_AT_END;
+        rt_hwsim_load(W->rec - 1, 0);
+        return 0;
+    }
+    return -1;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 内部调用 load/take_queue + 常量串 EventLogger_Push, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 静止时按预算方向备好下一段。返回 0 = 可以走, -1 = 无段可走。
+ *   段中 (0 < vt < T7): 两个方向都可直接走
+ *   停在段起点: 前进走本段; 倒退取历史里的前一条 (cur-1), 到地面则停
+ *   停在段终点: 倒退走本段; 前进取下一条 (历史重做, 否则队列)
+ * 端点判定不能只看虚拟时间: 零时长段 (如停在原地的 G01 X0) vt==0==T7, 起点终点同值,
+ * 必须结合 cross_dir (最近一次走完端点的方向) 区分 "刚装入/倒退回到起点" 与 "正向走到终点"。 */
+static int rt_hwsim_ensure(int forward)
+{
+    HwSimRt_t *W = &g_hwsim;
+    Interpolator_t *I = &g_interpolator;
+    double vt = I->virtual_time_ms;
+
+    if (W->cur >= 0 && vt > 0.0 && vt < I->T7) return 0;
+
+    if (forward) {
+        if (W->cur >= 0 && vt <= 0.0 && W->cross_dir != 1) return 0;
+        if (W->cur >= 0 && W->cur + 1 < W->rec) {
+            rt_hwsim_load(W->cur + 1, 0);
+            return 0;
+        }
+        return rt_hwsim_take_queue();
+    }
+
+    if (W->cur >= 0 && vt >= I->T7 && W->cross_dir != 2) return 0;
+    {
+        int64_t floor = W->rec - HWSIM_HIST_N;
+        if (floor < 0) floor = 0;
+        if (W->cur > floor) {
+            rt_hwsim_load(W->cur - 1, 1);
+            W->floor_evt = 0;
+            return 0;
+        }
+    }
+    W->target = W->path_pos;
+    if (!W->floor_evt) {
+        W->floor_evt = 1;
+        EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, HWSIM_EV_FLOOR, 0,
+                         "hwsim at start of reversible path");
+    }
+    return -1;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 仅四则运算 + 比较; 除数均有下限, NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 手轮追目标律: 按路径误差决定本周期的带符号时间比例 (未乘 time_scale)。
+ *   gate != 0 (进给保持 / 报警 / 会话收尾): 目标钉到制动点, 此后按律自然减速。
+ *   limit_en: 本周期目标不超过 limit (下一段未就绪时限制在本段终点), 不改 W->target。
+ * 返回值单位: ms 虚拟时间 / ms 周期, 范围 [-1, 1]。 */
+static double rt_hwsim_law(int gate, int limit_en, double limit)
+{
+    HwSimRt_t *W = &g_hwsim;
+    int n = W->n;
+    int an = (n < 0) ? -n : n;
+
+    if (gate) {
+        if (!W->gate_latched) {
+            W->gate_latched = 1;
+            if (n == 0) {
+                W->target = W->path_pos;
+            } else {
+                /* 制动总距离 n(n-1)/2·dstep (与 rt_mpg_step 步骤 8 同款) */
+                double d_dec = 0.5 * (double)an * ((double)an - 1.0) * W->dstep;
+                double err0  = W->target - W->path_pos;
+                double aerr0 = (err0 < 0.0) ? -err0 : err0;
+                if (!((err0 > 0.0) == (n > 0) && aerr0 <= d_dec))
+                    W->target = W->path_pos + ((n > 0) ? d_dec : -d_dec);
+            }
+        }
+    } else {
+        W->gate_latched = 0;
+    }
+
+    double tgt = W->target;
+    if (limit_en && tgt > limit) tgt = limit;
+    double err = tgt - W->path_pos;
+    double ae  = (err < 0.0) ? -err : err;
+
+    /* 规划速度对律自身状态的钳制: n 不得超过规划速度能兑现的档数 */
+    int n_cap = 0;
+    if (W->v_prof > HWSIM_VPROF_EPS && W->dv > 1e-12) {
+        double c = (W->v_prof * 1000.0) / W->dv;
+        n_cap = (int)c;
+        if (n_cap > W->n_lim) n_cap = W->n_lim;
+    }
+    if (n > n_cap) n = n_cap;
+    else if (n < -n_cap) n = -n_cap;
+    an = (n < 0) ? -n : n;
+
+    int sgn_n = (n > 0) - (n < 0);
+    int sgn_e = (err > 0.0) - (err < 0.0);
+    int nnew;
+    if (n != 0 && ((err > 0.0) != (n > 0))) {
+        nnew = n - sgn_n;       /* 反向指令: 先减速过 0 */
+    } else if (ae <= 0.5 * (double)an * ((double)an + 1.0) * W->dstep) {
+        nnew = n - sgn_n;       /* 减速 */
+    } else if (ae <= 0.5 * (double)(an + 1) * ((double)an + 2.0) * W->dstep) {
+        nnew = n;               /* 保持 */
+    } else {
+        nnew = n + sgn_e;       /* 加速 */
+        int anl = (nnew < 0) ? -nnew : nnew;
+        if (anl > W->n_lim) nnew = (nnew > 0) ? W->n_lim : -W->n_lim;
+    }
+
+    int sgn_d = (nnew > 0) - (nnew < 0);
+    int annew = (nnew < 0) ? -nnew : nnew;
+    double ratio;
+    if (annew > n_cap) {
+        /* 需求超过规划可兑现速度: 跟规划剖面走 (含从静止起步: n_cap=0) */
+        nnew = (sgn_d > 0) ? n_cap : -n_cap;
+        ratio = (double)sgn_d;
+        W->rt_flags |= HWSIM_FLAG_CAPPED;
+    } else {
+        W->rt_flags &= ~(uint32_t)HWSIM_FLAG_CAPPED;
+        ratio = (nnew == 0) ? 0.0
+              : ((double)nnew * W->dv * 0.001) / W->v_prof;
+             /* annew <= n_cap 且 nnew != 0 ⇒ v_prof > dv/1000, 比例 <= 1 */
+    }
+    /* 末段细爬: 律已静止而剩余不足一格 → 小数比例精确走完 (无位置跳变)。
+     * 规划速度已趋近 0 (段起点/终点) 时无法按比例细爬, 改走满一步: 从静止起步时 S 曲线
+     * 每毫秒位移极小, 不会过冲; 到段尾则正好越过边界 — 否则会停在离终点 1e-11mm 处
+     * 永远"没走完", 解析器等不到队列排空。 */
+    if (nnew == 0 && !gate && ae > 0.0 && ae <= W->dstep) {
+        ratio = (W->v_prof > HWSIM_VPROF_EPS) ? (err / W->v_prof)
+                                             : ((err > 0.0) ? 1.0 : -1.0);
+        if (ratio > 1.0) ratio = 1.0;
+        else if (ratio < -1.0) ratio = -1.0;
+    }
+    W->n = nnew;
+    return ratio;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 每次迭代一次 rt_scurve_eval (解析式四则运算), 迭代有上限,
+ *   NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC.
+ * 按带符号预算沿路径遍历: budget > 0 前进 (虚拟时间增大), < 0 倒退 (虚拟时间减小)。
+ * 所有段 (含微段) 都走解析式, 不做位置跳变。段中停下时 is_moving 保持 1 (段在进行中)。 */
+static void rt_hwsim_traverse(double budget, double scale)
+{
+    HwSimRt_t *W = &g_hwsim;
+    Interpolator_t *I = &g_interpolator;
+
+    for (int iter = 0; iter < HWSIM_ITER_CAP; iter++) {
+        if (!(budget > 1e-12) && !(budget < -1e-12)) break;
+        if (!I->is_moving && rt_hwsim_ensure(budget > 0.0) != 0) break;
+        W->move_dir = (budget > 0.0) ? 1 : -1;
+        double vt = I->virtual_time_ms;
+        double vprof = 0.0, s = 0.0;
+        int cross = 0;
+        if (budget > 0.0) {
+            double rem = I->T7 - vt;
+            if (budget < rem) {
+                I->virtual_time_ms = vt + budget;
+                budget = 0.0;
+            } else {
+                I->virtual_time_ms = I->T7;
+                budget -= rem;
+                cross = 1;
+            }
+            rt_scurve_eval(0, scale, &vprof, &s);
+        } else {
+            if (-budget < vt) {
+                I->virtual_time_ms = vt + budget;
+                budget = 0.0;
+            } else {
+                I->virtual_time_ms = 0.0;
+                budget += vt;
+                cross = 2;
+            }
+            rt_scurve_eval(1, scale, &vprof, &s);
+        }
+        I->is_moving = cross ? 0 : 1;
+        if (cross) W->cross_dir = (uint8_t)cross;   /* 1 = 正向到终点, 2 = 倒退到起点 */
+        I->v_current = vprof * scale;
+        W->v_prof    = vprof;
+        W->path_pos  = W->hist[W->cur % HWSIM_HIST_N].path_off + s;
+    }
+    if (W->move_dir == 0) I->v_current = 0.0;
+}
+
+/* @Context: 1ms Hard-RT Thread (EtherCAT)
+ * @Danger: 一次 seqlock 单次尝试读 + 四则运算 + 常量串 EventLogger_Push,
+ *   NO BLOCKING / NO MATH.H / NO PRINTF / NO MALLOC / NO SPIN.
+ * @Thread-Safety: g_parser_ctrl.hw_verify/hw_park/is_running 为非实时写的 int (与 rt_mpg_step
+ *   读 is_running 同模式); g_hwsim 配置字段非实时写、RT 读。
+ * 手轮模拟每周期入口。模式位未置且无会话意图时立即返回 0。
+ * 返回 1 = 本周期有段装入或位置推进 (调用方据此放行轨迹落盘)。 */
+static int rt_hwsim_step(void)
+{
+    HwSimRt_t *W = &g_hwsim;
+    Interpolator_t *I = &g_interpolator;
+    int want = (g_parser_ctrl.hw_verify != 0 && g_parser_ctrl.is_running != 0);
+    int on   = (I->mode_flags & SMC_MODE_HW_VERIFY) != 0;
+
+    if (want && !on) {
+        rt_hwsim_reset();
+        I->mode_flags |= SMC_MODE_HW_VERIFY;
+        on = 1;
+        I->is_moving = 0;
+        I->is_waiting_mcode = 0;
+        W->rt_state = HWSIM_STATE_WAITING;
+        EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, HWSIM_EV_START, 0,
+                         "hwsim session start");
+    }
+    if (!on) return 0;
+
+    int alarm = (atomic_load_explicit(&g_sys_alarm_state, memory_order_acquire) != 0
+                 || overtravel_locked());
+    int ending = !want;
+    if (ending) W->rt_state = HWSIM_STATE_ENDING;
+
+    /* 1. 读手轮: 基线每周期无条件更新 — 闸门/收尾期间转动的格数被吞, 无积压 */
+    int32_t d = 0;
+    int enabled = W->enabled_prev;
+    {
+        MpgShared_t s;
+        if (mpg_shared_try_read(&s) == 0) {
+            if (!W->wheel_seen || s.epoch != W->epoch_seen) {
+                W->wheel_old = s.wheel_counts;
+                W->wheel_seen = 1;
+                W->epoch_seen = s.epoch;
+            }
+            d = s.wheel_counts - W->wheel_old;
+            W->wheel_old = s.wheel_counts;
+            W->scale_mm = s.scale_mm;
+            W->vel_mode = s.vel_mode;
+            enabled = (s.enabled != 0);
+        }
+    }
+    W->enabled_prev = (uint8_t)(enabled ? 1 : 0);
+
+    /* 2. 自动前进/后退租约 (界面每 80ms 续租; 断线 500ms 后自停) */
+    {
+        uint32_t seq = atomic_load_explicit(&W->auto_seq, memory_order_acquire);
+        if (seq != W->auto_seq_seen) {
+            W->auto_seq_seen = seq;
+            W->auto_lease_ms = HWSIM_AUTO_LEASE_MS;
+        } else if (W->auto_lease_ms > 0) {
+            W->auto_lease_ms--;
+        }
+    }
+
+    /* 3. 闸门: 报警/越程、会话收尾、进给保持、回零/抬升/点动 — 期间不吃新格数 */
+    int gate = (alarm || ending || I->pause_request || I->hold_state != HOLD_NORMAL
+                || I->homing_state != 0 || I->safe_lift_state != 0
+                || atomic_load_explicit(&I->jog_active_req, memory_order_acquire) != 0);
+
+    /* 可倒退范围的地面 = 历史环最老可用段的起点 (会话起点 = 0) */
+    double floor_pos = 0.0;
+    if (W->rec > HWSIM_HIST_N) floor_pos = W->hist[W->rec % HWSIM_HIST_N].path_off;
+
+    /* 4. 新行程只进无闸门期 */
+    if (!gate) {
+        if (enabled && d != 0) {
+            W->target += (double)d * W->scale_mm;
+            W->detents_total += d;
+            /* 速度模式 (档案 [mpg] vel_mode=1, 与点动同语义): 超前量不超过制动距离,
+             * 转得比机器跟得上更快的格数丢弃, 不积压 */
+            if (W->vel_mode) {
+                double stop = 0.5 * (double)W->n_lim * ((double)W->n_lim + 1.0) * W->dstep;
+                double lead = W->target - W->path_pos;
+                if (lead > stop) W->target = W->path_pos + stop;
+                else if (lead < -stop) W->target = W->path_pos - stop;
+            }
+        }
+        /* 自动前进/后退 (界面虚拟手轮"按住"): 目标不积分, 每周期重设为
+         *   当前位置 + 方向 × (有效速度的制动距离 + 余量)
+         * 有效速度 = min(自动速度, 当前规划速度)。松手后最多再走一个制动距离;
+         * 路径规划速度低时 (微段 ~1mm/s) 也不会积压行程 — 否则松手或反向后机器
+         * 还会按积压继续走。除数 dv 在装段时有下限, 恒为正。 */
+        if (W->auto_lease_ms > 0 && W->auto_dir != 0) {
+            double n_a = W->auto_speed_mm_s / W->dv;
+            double n_c = 0.0;
+            double lead;
+            if (n_a > (double)W->n_lim) n_a = (double)W->n_lim;
+            if (W->v_prof > HWSIM_VPROF_EPS) n_c = (W->v_prof * 1000.0) / W->dv;
+            if (n_c > n_a) n_c = n_a;
+            lead = 0.5 * n_c * (n_c + 1.0) * W->dstep + 3.0 * W->dstep;
+            W->target = W->path_pos + ((W->auto_dir == 1) ? lead : -lead);
+        }
+        /* 目标不越过地面; 机器回到地面后补报一次到地面事件 */
+        if (W->target < floor_pos) {
+            W->target = floor_pos;
+            W->floor_dem = 1;
+        }
+    }
+
+    /* 4b. 下一段尚未就绪 (规划未释放) 时, 本周期把律的目标限制在本段终点: 律提前减速,
+     *    到边界正好停稳, 而不是带着速度撞在未释放段的边界上。只限制本周期, 不改
+     *    W->target — 下一段就绪后原有行程继续有效 (格数不丢)。 */
+    int limit_en = 0;
+    double limit = 0.0;
+    if (!gate && W->cur >= 0 && I->is_moving && W->target > W->path_pos) {
+        int ready;
+        if (W->cur + 1 < W->rec) {
+            ready = 1;
+        } else {
+            int head = atomic_load_explicit(&g_cmd_queue.write_head, memory_order_acquire);
+            int tail = atomic_load_explicit(&g_cmd_queue.read_tail, memory_order_acquire);
+            ready = (head != tail)
+                    && (atomic_load_explicit(&g_cmd_queue.buffer[tail].is_ready,
+                                             memory_order_acquire) == 1);
+        }
+        if (!ready) {
+            const HwSimHist_t *e = &W->hist[W->cur % HWSIM_HIST_N];
+            limit_en = 1;
+            limit = e->path_off + e->total_distance;
+        }
+    }
+
+    /* 5. 时间比例 (含进给保持的 time_scale); 报警/越程: 立即冻结并丢弃剩余行程 */
+    double ts = I->time_scale;
+    if (ts > 1.0) ts = 1.0;
+    else if (ts < 0.0) ts = 0.0;
+    double scale = 0.0;
+    if (alarm) {
+        W->n = 0;
+        W->target = W->path_pos;
+        W->gate_latched = 0;
+        W->auto_lease_ms = 0;
+        I->is_moving = 0;
+    } else {
+        scale = rt_hwsim_law(gate, limit_en, limit) * ts;
+    }
+
+    /* 6. 遍历 */
+    int64_t cur0 = W->cur;
+    W->move_dir = 0;
+    rt_hwsim_traverse(scale, scale);
+
+    if (!ending) {
+        if (W->move_dir > 0) {
+            W->rt_state = HWSIM_STATE_FORWARD;
+            W->floor_evt = 0;
+            W->floor_dem = 0;
+        } else if (W->move_dir < 0) {
+            W->rt_state = HWSIM_STATE_REVERSE;
+            W->rt_flags &= ~(uint32_t)HWSIM_FLAG_AT_END;
+            W->floor_dem = 1;        /* 倒退途中: 回到地面后补报一次到地面事件 */
+        } else {
+            W->rt_state = HWSIM_STATE_WAITING;
+            /* 已回到地面 (倒退到此, 或向后需求被地面钳住): 报一次事件, 离开地面前不重复 */
+            if (W->floor_dem && W->path_pos <= floor_pos + 1e-9) {
+                W->floor_dem = 0;
+                if (!W->floor_evt) {
+                    W->floor_evt = 1;
+                    EventLogger_Push(SEVERITY_INFO, SOURCE_MANUAL, HWSIM_EV_FLOOR, 0,
+                                     "hwsim at start of reversible path");
+                }
+            }
+        }
+    }
+
+    /* 7. 收尾 (自然结束路径): 会话已结束 + 解析器已退出 + 律已静止 + 队列为空。
+     * 不把"清队列待办 / 报警"算作满足条件: 那两条路径各自的安全点会直接调
+     * rt_hwsim_force_off (且同样等解析器退出)。这样 SimActive 清零严格意味着
+     * 解析器已停、队列已清, 之后可以立即重新开始。 */
+    if (ending) {
+        int rest = (W->n == 0 && W->move_dir == 0);
+        int qempty = (atomic_load_explicit(&g_cmd_queue.write_head, memory_order_acquire)
+                      == atomic_load_explicit(&g_cmd_queue.read_tail, memory_order_acquire));
+        if (rest && qempty && g_parser_ctrl.is_running == 0) rt_hwsim_force_off();
+    }
+
+    return (W->move_dir != 0 || W->cur != cur0) ? 1 : 0;
 }
 
 /* ====================================================================
@@ -1204,6 +1842,8 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                     }
                     /* MPG: 同款强停 (rt_mpg_force_idle 内部幂等, 已空闲则无操作) */
                     rt_mpg_force_idle();
+                    /* 手轮模拟: 队列即将被清空 → 历史环失效, 立即退出会话 (幂等) */
+                    rt_hwsim_force_off();
                 /* 门 = 每轴都已到终态 (就绪或故障锁存) 且总线无故障: 锁存轴不再永久挡住复位 */
                 if(rt_servo_settled() && (!g_interpolator.is_moving || g_interpolator.hold_state == HOLD_PAUSED)){
                     /* P0-1 Homing: 残留状态清理 (仅复位真正执行时回打):
@@ -1284,6 +1924,10 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                 }
                 /* MPG: 同款强停 (幂等) */
                 rt_mpg_force_idle();
+                /* 手轮模拟: 队列即将被清空 → 历史环失效, 退出会话 (幂等)。只在解析器已退出
+                 * 时在这里清; 解析器还在退出路径上时留给 rt_hwsim_step 的收尾 (它等
+                 * !is_running), 保证 SimActive 清零时解析器确已停, 之后可立即重新开始。 */
+                if (!g_parser_ctrl.is_running) rt_hwsim_force_off();
                 g_interpolator.is_moving = 0;
                 g_interpolator.is_waiting_mcode = 0;
                 g_interpolator.pause_request = 0;
@@ -1739,6 +2383,12 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
              * 动过位置即冻结本拍段消费 (与 JOG 置 ms_budget=0 同款)。 */
             if (rt_mpg_step()) ms_budget = 0.0;
 
+            /* 手轮模拟 (HWSIM, 2026-12-08): 模式位置位期间接管运动 — ms_budget 置 0,
+             * 前向消费环不运行, rt_hwsim_step 用自己的带符号预算沿程序路径前进/倒退。
+             * 每周期都调用 (无会话且模式位未置时立即返回), 以便在会话沿上同步模式位。 */
+            int hw_moved = rt_hwsim_step();
+            if (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) ms_budget = 0.0;
+
             // 论文1 S10: 记录本周期虚拟时间预算起点 (SafeLift/Homing/JOG 冻结路径
             // 已把 ms_budget 置 0, 故此处捕获的是"实际可推进"的预算)。
             // 周期末 (ms_budget_initial - ms_budget) = 本周期真实推进的虚拟时间。
@@ -1969,9 +2619,12 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                || g_interpolator.hold_state == HOLD_PAUSED) ? 1 : 0;
                 /* eff_scale = 本周期真实时间缩放 (time_scale × override_ratio,
                  *   v1 clamp ≤ 1.0); moving = 段在飞 (override 只对运动段生效)。 */
-                bt_rt_cycle(cycle, virt_inc, hold_on,
-                            (double)cycletime / 1000000.0,
-                            eff_scale, g_interpolator.is_moving ? 1 : 0);
+                /* 手轮模拟不走 block 计时插桩 (虚拟时间比例由手轮决定, 不是规划时长) */
+                if (!(g_interpolator.mode_flags & SMC_MODE_HW_VERIFY)) {
+                    bt_rt_cycle(cycle, virt_inc, hold_on,
+                                (double)cycletime / 1000000.0,
+                                eff_scale, g_interpolator.is_moving ? 1 : 0);
+                }
             }
 
             // ---- P2-A-2: Override + Dry-Run "有效输出"计算 (RT 单写者) ----
@@ -1989,8 +2642,10 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
             //   - 仅修改输出镜像, 不改 *_rt 原始模态 (dry_run 关闭后立即恢复正常)
             //   - 不影响 ms_budget (override 时间缩放在前面已完成)
             //   - laser_enable_rt 强制 0 后, laser_rt_apply_aux 不会重开 (emergency_kill 同机制)
-            if (g_interpolator.mode_flags & SMC_MODE_DRY_RUN) {
-                // Dry-Run: 强制 0
+            //   2026-12-08: 手轮模拟 (HW_VERIFY) 同样强制 0 — 模拟只看轨迹, 工艺输出不出力
+            //   (g_laser_rt → PDO 另有 laser_rt_flush_pdos 的输出闸门兜底)。
+            if (g_interpolator.mode_flags & (SMC_MODE_DRY_RUN | SMC_MODE_HW_VERIFY)) {
+                // Dry-Run / 手轮模拟: 强制 0
                 g_interpolator.eff_spindle_mode_rt  = 0;
                 g_interpolator.eff_spindle_rpm_rt   = 0.0;
                 g_interpolator.eff_coolant_state_rt = 0;
@@ -2077,7 +2732,10 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg)
                                      || (mpg_stop_flush > 0)
                                      // 越程: trip 之后 is_moving=0 且 JOG/MPG/homing 均被清,
                                      // 但本模块正在写制动/退限轨迹 — 不显式落盘则整段不可见。
-                                     || overtravel_moving();
+                                     || overtravel_moving()
+                                     // 手轮模拟: 追目标律按带符号预算直接驱动 virtual_time_ms
+                                     // (ms_budget 已被置 0), 段装入/推进须显式落盘。
+                                     || (hw_moved != 0);
             if (force_log) {
                 atomic_store_explicit(&g_sim_force_log, 0, memory_order_release);
             }

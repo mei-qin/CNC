@@ -714,6 +714,39 @@ int SMC_MpgConfigure(int vel_mode, double accel_fraction, int enable);
 int SMC_MpgStatus(SmcMpgStatusRes *out);
 
 
+// =======================================================
+// 手轮模拟 (2026-12-08): 开始 / 结束 / 自动前进后退 / 配置 / 状态
+// =======================================================
+// 语义: 已加载的主程序以"手轮跟随"方式运行 — 转动手轮 (USB 手轮或 SMC_MpgInject)
+// 机器沿程序路径走: 顺时针前进、逆时针原路倒退, 可停在段中间; 每格行程 = 手轮倍率
+// (scale_mm), 速度不超过模拟最高速度和程序段规划速度。轴真动, 但 M 段不入队
+// (不输出/不等待), spindle/coolant/laser 输出强制 0。到 M30/M02/文件尾后停在终点
+// 并停放, 仍可倒退回看, 直到 SMC_HwVerifyStop。参考 LinuxCNC 2.9 reverse_run。
+// @Thread-Safety: 非实时线程调用; 会话意图经 g_parser_ctrl.hw_verify 传给 RT, 模式位
+//   SMC_MODE_HW_VERIFY 由 RT 独占置/清。
+
+// 开始手轮模拟 (前置检查同 SMC_RunLoadedProgram)
+// 返回: 0=ok, -1..-5 同 SMC_RunLoadedProgram, -6=工艺输出未关 (激光/主轴/冷却/气体),
+//       -2 另含: 点动/安全抬升中, 或上一轮会话尚未收尾
+int SMC_HwVerifyStart(void);
+
+// 结束手轮模拟: 运行中 = 程序 Stop (减速 + 清队列); 末尾停放中 = 解除停放走正常收尾
+// 返回: 0=ok, -1=当前无会话
+int SMC_HwVerifyStop(void);
+
+// 自动前进/后退 (界面虚拟手轮"按住"用): 每次调用续租 500ms, 客户端须周期性重发
+//   direction: 0=停 1=前进 2=后退; speed_mm_s: >0, 超过最高速度按最高速度
+// 返回: 0=ok, -1=参数非法, -2=无会话
+int SMC_HwVerifyRun(int direction, double speed_mm_s);
+
+// 模拟最高速度 (mm/s), 默认 25; 仅手轮模拟使用, 不入档案
+// 返回: 0=ok, -1=参数非法 (<=0 / 非有限 / >5000)
+int SMC_HwVerifyConfig(double max_speed_mm_s);
+
+// 手轮模拟状态查询 (RT 字段 best-effort 读)。返回: 0=ok, -1=out 为 NULL
+int SMC_HwVerifyStatus(SmcHwVerifyStatusRes *out);
+
+
 #ifdef __cplusplus
 }
 #endif

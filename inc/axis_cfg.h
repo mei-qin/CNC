@@ -796,6 +796,106 @@ typedef struct {
     _Alignas(64) atomic_flag queue_spinlock;
 } CommandQueue_t;
 
+/* ================================================================
+ * 手轮模拟 HWSIM (2026-12-08) — 沿程序路径的手轮连续跟随 + 原路倒退
+ *
+ * 语义: SMC_MODE_HW_VERIFY 置位期间, 插补器不再按时间消费队列, 而是由手轮追目标律
+ *   给出"沿路径的带符号时间比例": 前进 = virtual_time_ms 增大; 倒退 = 同一段的
+ *   virtual_time_ms 从 T7 减回 0。位置始终由 S 曲线绝对解析求得 (不引入增量积分),
+ *   倒退因此是原路的精确回放。已执行段记入静态历史环, 倒退/重做都从历史环取段
+ *   (与 LinuxCNC 2.9 tp->reverse_run + tcqBackStep 同思路)。
+ *
+ * @Thread-Safety: hist[] 与 rt_* 字段 RT 单写者, 非实时只做 best-effort 读
+ *   (SMC_HwVerifyStatus); max_speed_mm_s / auto_dir / auto_speed_mm_s 非实时写、RT 读
+ *   (对齐单字读, 撕裂只影响一拍取值); auto_seq 原子, 每次 SMC_HwVerifyRun 调用 +1,
+ *   RT 读到新值即续租 (界面断线后自动前进自停)。
+ * ================================================================ */
+#define HWSIM_HIST_N            8192    /* 历史环容量 (微段数) */
+#define HWSIM_DEF_MAX_SPEED     25.0    /* 默认最高速度 mm/s (SMC_HwVerifyConfig 可改) */
+#define HWSIM_AUTO_LEASE_MS     500     /* 自动前进/后退租约 (ms) */
+
+/* rt_state 取值 */
+#define HWSIM_STATE_OFF      0          /* 未激活 */
+#define HWSIM_STATE_WAITING  1          /* 会话中, 静止待手轮 */
+#define HWSIM_STATE_FORWARD  2          /* 前进中 */
+#define HWSIM_STATE_REVERSE  3          /* 倒退中 */
+#define HWSIM_STATE_ENDING   4          /* 会话已结束, 等 RT 收尾 */
+
+/* rt_flags 位 */
+#define HWSIM_FLAG_AT_END     0x01     /* 已到已下发路径末端, 前进需求被钳在当前位置 */
+#define HWSIM_FLAG_TRUNCATED  0x02     /* 历史环溢出, 更早的段不可倒退 */
+#define HWSIM_FLAG_CAPPED     0x04     /* 手轮需求超过规划速度, 正按规划剖面走 */
+
+/* 事件码 (SOURCE_MANUAL) */
+#define HWSIM_EV_START        0x0070   /* 会话开始 */
+#define HWSIM_EV_END          0x0071   /* 会话结束 */
+#define HWSIM_EV_FLOOR        0x0072   /* 已到可倒退范围的地面 */
+#define HWSIM_EV_TRUNCATED    0x0073   /* 历史环溢出 */
+#define HWSIM_EV_STUCK        0x0074   /* 收尾受阻: 等 RT 清模式位超时 */
+
+/* 历史环条目: 一个已执行运动段的完整 S 曲线剖面 (段首次出队时拷入) */
+typedef struct {
+    double start_pos[AXIS_NUM];     /* 段起点 (G53), 首次出队时的 current_pos */
+    double target_pos[AXIS_NUM];    /* 段终点 (G53) */
+    double dir_vec[AXIS_NUM];
+    double total_distance;          /* mm */
+    double path_off;                /* 段起点沿路径的累计长度 (会话起点 = 0) */
+    double T[7];                    /* T1..T7 (ms) */
+    double v[7];                    /* v0..v6 (mm/ms) */
+    double s[7];                    /* s0..s6 (mm) */
+    double j1, a2, j3, j5, a6, j7;
+    double v_end;
+    double acc;                     /* 规划加速度 (mm/s^2), 手轮律用 */
+    double T_total;
+    uint64_t seg_id;
+    int32_t  line_no;
+    CoordSystem_t active_wcs;
+    uint8_t  motion_type;
+    uint8_t  is_exact_stop;
+    uint8_t  is_tilt_active;
+    double wcs_offset_snap[AXIS_NUM];
+    double wcs_rot_snap[9];
+} HwSimHist_t;
+
+typedef struct {
+    /* ---- 非实时写, RT 读 ---- */
+    double max_speed_mm_s;          /* 模拟最高速度 */
+    int    auto_dir;                /* 自动前进/后退: 0 停 / 1 前进 / 2 后退 */
+    double auto_speed_mm_s;
+    _Atomic uint32_t auto_seq;      /* 续租序号 */
+
+    /* ---- RT 单写者 ---- */
+    HwSimHist_t hist[HWSIM_HIST_N];
+    int64_t  rec;                   /* 已记录段数 (单调增) */
+    int64_t  cur;                   /* 当前装入插补器的段下标, -1 = 无 */
+    int      n;                     /* 手轮律速度档数 (带符号) */
+    double   dv;                    /* 每周期速度增量 mm/s */
+    double   dstep;                 /* n=1 每周期位移 mm */
+    int      n_lim;                 /* 最高速度对应的档数上限 */
+    double   v_prof;                /* 当前虚拟时刻的规划速度 (mm/ms, >= 0) */
+    double   path_pos;              /* 当前位置沿路径的长度 (mm, 会话起点 = 0) */
+    double   target;                /* 路径长度目标 (mm) */
+    double   scale_mm;              /* 最近读到的手轮每格位移 */
+    int32_t  wheel_old;             /* wheel_counts 基线 */
+    uint32_t epoch_seen;
+    uint32_t auto_seq_seen;
+    int      auto_lease_ms;
+    int64_t  detents_total;         /* 累计格数 (带符号) */
+    int      rt_state;              /* HWSIM_STATE_* */
+    uint32_t rt_flags;              /* HWSIM_FLAG_* */
+    int8_t   move_dir;              /* 本周期运动方向 +1 / -1 / 0 */
+    uint8_t  wheel_seen;            /* 基线已建立 */
+    uint8_t  enabled_prev;
+    uint8_t  gate_latched;
+    uint8_t  floor_evt;             /* 到地面事件去抖 */
+    uint8_t  cross_dir;             /* 当前段最近一次走完端点的方向: 0 未走过 / 1 正向到终点 / 2 倒退到起点
+                                       (零时长段 vt==0==T7, 不能只看虚拟时间) */
+    uint8_t  floor_dem;             /* 目标曾被地面钳住, 机器回到地面后补报一次事件 */
+    uint8_t  vel_mode;              /* 手轮速度模式 (档案 [mpg]): 0 位置 (格数=行程) 1 限积压 */
+} HwSimRt_t;
+
+extern HwSimRt_t g_hwsim;           /* 定义在 smc_api.c (与 g_safe_lift_cfg 同模式) */
+
 typedef struct{
 
     CoordSystem_t current_coord;   // 当前坐标系 (RT 线程为唯一写者: 消费段时 = seg.active_wcs)

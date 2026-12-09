@@ -172,6 +172,7 @@ typedef struct {
     double   scale;
     int      axis_idx;    /* >=0 且 delta!=0 → counts[axis_idx] += delta */
     int32_t  delta;
+    int32_t  wheel_delta; /* !=0 → wheel_counts += wheel_delta (与轴选/Lead 无关, 手轮模拟用) */
 } MpgUsbPub_t;
 
 /* @Context: Non-RealTime Background Thread (mpg_usb 轮询线程)
@@ -192,6 +193,8 @@ static void publish(const MpgUsbPub_t *p)
     if (p->set_scale)  s.scale_mm    = p->scale;
     if (p->axis_idx >= 0 && p->axis_idx < AXIS_NUM && p->delta != 0)
         s.counts[p->axis_idx] += p->delta;     /* 累计器只增不清 */
+    if (p->wheel_delta != 0)
+        s.wheel_counts += p->wheel_delta;      /* 与轴选无关的累计格数 (手轮模拟) */
     s.stamp_ns = now_ns();
 
     mpg_commit(&s);
@@ -437,6 +440,13 @@ static void *mpg_usb_thread(void *arg)
                 p.axis_idx = axis_idx;
                 p.delta    = (int32_t)delta;
                 dirty      = 1;
+            }
+
+            /* 手轮模拟 (2026-12-08): 与轴选/倍率旋钮无关的格数 — 轴选 OFF 或 Lead 档时
+             * 单轴点动照旧不驱动, 但沿程序路径的手轮模拟仍要收到这一格 */
+            if (delta != 0) {
+                p.wheel_delta = (int32_t)delta;
+                dirty          = 1;
             }
 
             if (dirty) publish(&p);

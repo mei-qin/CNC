@@ -1,6 +1,7 @@
 #include "macro_eval.h"
 #include "global_def.h"   // g_coord_mgr, g_axis_map, g_sys_alarm_state, AXIS_NUM
 #include "axis_ctrl.h"    // api_flush_planner / is_trajectory_finished
+#include "gcode_parser.h" // g_parser_ctrl.hw_verify/abort_request (手轮模拟同步等待的中止响应)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +58,10 @@ static char sysvar_letter(int offset)
 static void sync_to_physical_state(void)
 {
     api_flush_planner();
-    while (!is_trajectory_finished()) {
+    /* 手轮模拟会话 (2026-12-08): 机器由手轮驱动, 可能长期到不了这一点 — Stop 必须
+     * 能打断这个等待, 否则解析器永远退不出去 */
+    while (!is_trajectory_finished()
+           && !(g_parser_ctrl.hw_verify && g_parser_ctrl.abort_request)) {
         usleep(1000);   // 1ms 轮询, 不阻塞 RT
     }
 }

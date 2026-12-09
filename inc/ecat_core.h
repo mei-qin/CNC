@@ -51,4 +51,9 @@ OSAL_THREAD_FUNC_RT ecat_thread_rt(void *arg);
 // 2. 故障检查线程：10ms周期，非实时，检测轴状态/故障（不影响实时性）
 OSAL_THREAD_FUNC ecat_thread_chk(void *arg);
 
+/* 手轮模拟: RT 状态与历史环初始化 (清零 + 默认最高速度)。
+ * @Context: Non-RealTime (SMC_InitAndStart, RT 线程启动前)
+ * @Thread-Safety: RT 线程启动前或已退出后调用 — 与 g_interpolator 字段初始化同条件。 */
+void hwsim_rt_init(void);
+
 #endif // ECAT_CORE_H

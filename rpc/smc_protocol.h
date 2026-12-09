@@ -246,6 +246,14 @@ typedef enum {
     SMC_CMD_SET_REFERENCE            = 0x0092, /* 告诉系统该轴当前的 G53 坐标 (标定 / 参考丢失后重新采纳) */
     SMC_CMD_GET_REFERENCE            = 0x0093, /* 逐轴参考点状态查询 */
     SMC_CMD_SIM_FORCE_SOFT_LIMIT     = 0x0094, /* sim-only: 绕过静止闸门直接改软限位 (验证 RT 后备检查) */
+
+    /* --- 手轮模拟 (2026-12-08): 0x0095 开始 / 0x0096 结束 / 0x0097 自动前进后退 /
+     *     0x0098 配置 / 0x0099 状态 --- */
+    SMC_CMD_HW_VERIFY_START          = 0x0095,  /* 开始手轮模拟 (已加载程序以手轮跟随方式运行) */
+    SMC_CMD_HW_VERIFY_STOP           = 0x0096,  /* 结束手轮模拟 (运行中=Stop / 末尾停放=正常收尾) */
+    SMC_CMD_HW_VERIFY_RUN            = 0x0097,  /* 自动前进/后退 (虚拟手轮按住), 500ms 租约 */
+    SMC_CMD_HW_VERIFY_CONFIG         = 0x0098,  /* 模拟最高速度 */
+    SMC_CMD_HW_VERIFY_STATUS         = 0x0099,  /* 手轮模拟状态 */
 } SmcCmdType;
 
 /* ============================================================
@@ -491,7 +499,11 @@ typedef struct {
 #define SMC_MODE_MPG_ACTIVE        0x0020  /* bit5: MPG 手轮追目标规划器活动 (RT 快照发布时按
                                             * g_interpolator.mpg_active 或入, 不写 mode_flags 全局,
                                             * 避免与 SMC_SetOverride 并发写竞争) */
-/* bit5..15 预留 */
+#define SMC_MODE_HW_VERIFY         0x0040  /* bit6: 手轮模拟会话中 (2026-12-08)。只允许 RT 置/清
+                                            * (ecat_core.c rt_hwsim_step), 非实时经 g_parser_ctrl.hw_verify
+                                            * 表达意图。置位期间插补器由手轮沿程序路径驱动, 可原路倒退;
+                                            * spindle/coolant/laser 输出强制 0 */
+/* bit7..15 预留 */
 
 /* SMC_SET_OVERRIDE (0x0034): mask/value 模式修改倍率 + 模式
  * -1 = 不改 (允许部分修改), 0..120 = 设置值 (clamp 后通过 Res 回读)
@@ -1462,6 +1474,55 @@ typedef struct {
     double  pos_limit_mm;
 } SmcSimForceSoftLimitReq;
 typedef struct { int32_t ret_code; } SmcSimForceSoftLimitRes;
+
+/* ============================================================
+ * 手轮模拟 (0x0095-0x0099), 2026-12-08
+ * 主程序加载后用手轮沿程序轨迹走: 顺时针前进、逆时针原路倒退, 可停在段中间;
+ * 轴真动但 M 段不入队、不输出、不等待。设计与并发模型见 inc/axis_cfg.h HWSIM 段。
+ * ============================================================ */
+/* SMC_HW_VERIFY_START (0x0095): 无 payload。
+ * ret_code: 0=ok, -1=越程锁定/未加载程序, -2=正在运行/上一轮未收尾/点动或抬升中/队列未排空,
+ *           -3=程序文件已变更需重新加载, -4=伺服未全就绪, -5=有轴未建立参考,
+ *           -6=工艺输出未关 (激光/主轴/冷却/气体仍在开) */
+typedef struct { int32_t ret_code; } SmcHwVerifyStartRes;
+/* SMC_HW_VERIFY_STOP (0x0096): 无 payload。
+ * ret_code: 0=ok (运行中 = 程序 Stop; 末尾停放中 = 解除停放正常收尾), -1=无会话 */
+typedef struct { int32_t ret_code; } SmcHwVerifyStopRes;
+/* SMC_HW_VERIFY_RUN (0x0097): direction=0 停 / 1 前进 / 2 后退; speed_mm_s 在 direction!=0
+ * 时必须 >0 (超过最高速度按最高速度)。每次调用续租 500ms, 客户端须周期性重发。
+ * ret_code: 0=ok, -1=参数非法, -2=无会话 */
+typedef struct {
+    int32_t direction;
+    double  speed_mm_s;
+} SmcHwVerifyRunReq;            /* pack(1) 12B */
+typedef struct { int32_t ret_code; } SmcHwVerifyRunRes;
+/* SMC_HW_VERIFY_CONFIG (0x0098): max_speed_mm_s >0 且 <=5000 (默认 25)。
+ * ret_code: 0=ok, -1=参数非法 */
+typedef struct {
+    double max_speed_mm_s;
+} SmcHwVerifyConfigReq;
+typedef struct { int32_t ret_code; } SmcHwVerifyConfigRes;
+/* SMC_HW_VERIFY_STATUS (0x0099): 无 payload。RT 字段 best-effort 读 (允许瞬间撕裂)。
+ * state: 0 未激活 / 1 静止待手轮 / 2 前进 / 3 倒退 / 4 会话结束收尾中
+ * flags: bit0 已到路径末端 / bit1 历史环溢出 (更早的段不可倒退) / bit2 正按规划剖面走 */
+typedef struct { uint32_t reserved; } SmcHwVerifyStatusReq;
+typedef struct {
+    int32_t  ret_code;
+    uint8_t  active;        /* 1 = 会话中 (SMC_MODE_HW_VERIFY 已置) */
+    uint8_t  state;         /* HWSIM_STATE_* */
+    uint8_t  parked;        /* parser 已到程序末尾停放 */
+    uint8_t  _pad;
+    uint32_t flags;         /* HWSIM_FLAG_* */
+    int32_t  direction;     /* 自动前进/后退方向 0/1/2 */
+    int32_t  detents;       /* 累计格数 (带符号) */
+    int32_t  hist_count;    /* 历史环已记录段数 (饱和 INT32_MAX) */
+    int32_t  _pad2;
+    double   path_pos_mm;   /* 当前位置沿路径的长度 (会话起点 = 0) */
+    double   target_mm;     /* 路径长度目标 */
+    double   speed_mm_s;    /* 实际速度 (带符号) */
+    double   max_speed_mm_s;
+    uint64_t seg_id;        /* 当前段 ID */
+} SmcHwVerifyStatusRes;         /* pack(1) 68B */
 
 #pragma pack(pop)
 

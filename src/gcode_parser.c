@@ -58,6 +58,32 @@ typedef struct {
 static CallFrame_t g_call_stack[MAX_CALL_DEPTH];
 static int         g_call_stack_top = 0;
 ParserControl_t g_parser_ctrl = {"", 0, 0, 0}; // 全局G-code解析控制变量，初始值为未运行、未暂停、未请求中止
+
+// @Context: Non-RealTime Background Thread (parser_thread)
+// @Safe: osal_usleep 轮询 + printf/EventLogger, 可阻塞。
+// @Thread-Safety: 只读 g_interpolator.mode_flags (RT 独占写) 与本线程自有的 g_parser_ctrl 字段。
+// 手轮模拟收尾 (2026-12-08): 会话意图已撤销 (hw_verify=0), 等 RT 清掉 SMC_MODE_HW_VERIFY。
+// 超时说明 RT 无法自行收尾 (律未静止, 或队列非空且无清队列待办) → 提交清队列请求强制
+// 收尾: parser 是运动段唯一生产者, 此处不再入队, 提交安全 (与 Stop 退出路径同一约束)。
+static void hwsim_wait_rt_idle(void)
+{
+    int wait_ms = 0;
+    while ((g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) && wait_ms < 3000) {
+        osal_usleep(20000);
+        wait_ms += 20;
+    }
+    if (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) {
+        printf("[Parser][WARN] 手轮模拟收尾超时 (%d ms), 提交清队列强制收尾\n", wait_ms);
+        EventLogger_Push(SEVERITY_WARN, SOURCE_MANUAL, HWSIM_EV_STUCK, wait_ms,
+                         "hwsim teardown stuck, queue flush requested");
+        g_interpolator.pause_request = 1;
+        atomic_store_explicit(&g_interpolator.stop_flush_request, 1, memory_order_release);
+        while ((g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) && wait_ms < 6000) {
+            osal_usleep(20000);
+            wait_ms += 20;
+        }
+    }
+}
 extern int api_push_trajectory(double target_pos[AXIS_NUM],double speed,double acc,double dec);
 extern int api_push_trajectory_g93(double target_pos[AXIS_NUM],double speed,double acc,double dec,double g93_dt_sec);
 extern int api_push_trajectory_passthrough(double target_pos[AXIS_NUM],double speed,double acc,double dec);
@@ -1343,7 +1369,11 @@ int parse_gcode_line(const char *gcode_line)
                 else if(m_code == 0){
                     // 断点续切 (2026-09-08): SEARCH 重放 / RUN 跳段区间内的 M0 属
                     // "已执行区间", 不暂停 (目标边界在其后)
-                    if (g_parser_ctrl.program_mode == PROGRAM_MODE_SEARCH ||
+                    // 手轮模拟 (2026-12-08): M0 也不暂停 — 机器停走由手轮决定。
+                    // LoadProgram 预览同理: 预览期暂停会让解析器永远停在 M0, 程序加载不完
+                    if (g_parser_ctrl.hw_verify ||
+                        g_parser_ctrl.program_mode == PROGRAM_MODE_PREVIEW ||
+                        g_parser_ctrl.program_mode == PROGRAM_MODE_SEARCH ||
                         (g_parser_ctrl.program_mode == PROGRAM_MODE_RUN &&
                          g_parser_ctrl.resume_active &&
                          g_current_line_no < g_parser_ctrl.resume_target_line)) {
@@ -1361,8 +1391,10 @@ int parse_gcode_line(const char *gcode_line)
                 // 开关关 (默认): M1 视为 no-op (兼容现有 NC 程序)
                 // 开关开 (HMI 显式启用): M1 等价 M0, 走真暂停路径
                 else if(m_code == 1){
-                    // 断点续切: 同 M0 门控
-                    if (g_parser_ctrl.program_mode == PROGRAM_MODE_SEARCH ||
+                    // 断点续切: 同 M0 门控; 手轮模拟 / LoadProgram 预览中同样不暂停
+                    if (g_parser_ctrl.hw_verify ||
+                        g_parser_ctrl.program_mode == PROGRAM_MODE_PREVIEW ||
+                        g_parser_ctrl.program_mode == PROGRAM_MODE_SEARCH ||
                         (g_parser_ctrl.program_mode == PROGRAM_MODE_RUN &&
                          g_parser_ctrl.resume_active &&
                          g_current_line_no < g_parser_ctrl.resume_target_line)) {
@@ -1423,14 +1455,38 @@ int parse_gcode_line(const char *gcode_line)
 
                     // Step 2: 等队列排空 + RT 自然停下 (100ms 轮询, 30s 超时)
                     int wait_ms = 0;
-                    while (!is_trajectory_finished() && wait_ms < 30000) {
-                        if (g_parser_ctrl.abort_request) break;
-                        osal_usleep(100000);
-                        wait_ms += 100;
-                    }
-                    if (wait_ms >= 30000) {
-                        printf("[Parser][WARN] M%d 安全停超时 (队列 30s 未空), 强制收尾\n",
-                               m_code);
+                    if (g_parser_ctrl.hw_verify) {
+                        /* 手轮模拟 (2026-12-08): 机器由手轮驱动, 排空时间不确定 → 不设超时。
+                         * 排空后停放, 期间仍可倒退回看, 直到关闭模拟 (hw_verify 清零)。
+                         * Stop (abort) 与报警照常中止等待; 中止时不在这里等 RT 收尾
+                         * (会话尚未结束), 交给解析器退出路径。 */
+                        while (!is_trajectory_finished() && !g_parser_ctrl.abort_request
+                               && atomic_load_explicit(&g_sys_alarm_state,
+                                                       memory_order_relaxed) == 0) {
+                            osal_usleep(50000);
+                        }
+                        /* 排空后才算"末尾停放" (hw_park): 排空期间关闭模拟走程序 Stop */
+                        g_parser_ctrl.hw_park = 1;
+                        while (g_parser_ctrl.hw_verify && !g_parser_ctrl.abort_request
+                               && atomic_load_explicit(&g_sys_alarm_state,
+                                                       memory_order_relaxed) == 0) {
+                            osal_usleep(50000);
+                        }
+                        g_parser_ctrl.hw_park = 0;
+                        /* 报警退出时会话意图仍在: 先撤销 (RT 清位条件含报警)。这里不等 RT
+                         * 收尾 — 等解析器退出后在退出路径末尾统一等, 保证"SimActive 已清"时
+                         * 解析器也已停, 可以立即重新开始。 */
+                        if (!g_parser_ctrl.abort_request) g_parser_ctrl.hw_verify = 0;
+                    } else {
+                        while (!is_trajectory_finished() && wait_ms < 30000) {
+                            if (g_parser_ctrl.abort_request) break;
+                            osal_usleep(100000);
+                            wait_ms += 100;
+                        }
+                        if (wait_ms >= 30000) {
+                            printf("[Parser][WARN] M%d 安全停超时 (队列 30s 未空), 强制收尾\n",
+                                   m_code);
+                        }
                     }
 
                     // Step 3: parser 模态复位 (spindle/coolant 全关 + 修复 P1 跨程序泄漏)
@@ -1451,8 +1507,10 @@ int parse_gcode_line(const char *gcode_line)
                             g_interpolator.spindle_override_ratio = 1.0;
                         }
                         // 运行模式标志 (single block / dry run) 随 M30 程序复位一并清零,
-                        // 保证"程序结束 = 干净起点" (也满足 T11 期望 mode_flags=0).
-                        g_interpolator.mode_flags = 0;
+                        // 保证"程序结束 = 干净起点" (也满足 T11 期望 mode_flags=0)。
+                        // 手轮模拟位 (2026-12-08) 只归 RT 清: 会话被 Stop/报警中止时此刻仍置位,
+                        // 由解析器退出路径提交清队列后 RT 自行收尾。
+                        g_interpolator.mode_flags &= (uint16_t)SMC_MODE_HW_VERIFY;
                     }
                     // 模态精准停也要重置 (G61 不应跨程序)
                     g_state.modal_exact_stop       = 0;
@@ -1868,8 +1926,12 @@ int parse_gcode_line(const char *gcode_line)
         // P1: 改用 wait_motion_settle — 先等 is_moving 置 1 再等归 0。原写法在 RT
         //     尚未取段时立即返回, 下一行 (如被禁的 G02) 会抢先报警锁存, RT 放弃
         //     已入队的定位段 → TC-4/TC-5 的 CSV 零数据行 (spec 要求定位段已执行)。
-        wait_motion_settle();
-        api_sync_planner_cursor();
+        /* 手轮模拟会话 (2026-12-08): 不同步等待 (机器由手轮驱动, 可能长时间不动),
+         * 也不同步规划光标 (会把后续路径拉回机床当前位置)。定位段本身照常入队。 */
+        if (!g_parser_ctrl.hw_verify) {
+            wait_motion_settle();
+            api_sync_planner_cursor();
+        }
         // 旋转轴逻辑位同步 (s 为机械绝对角, logical = s − w)
         for(int k = 0; k < 2; k++){
             int r = (k == 0) ? r1 : r2;
@@ -1964,6 +2026,12 @@ int parse_gcode_line(const char *gcode_line)
     // 调 axis_homing_multi 阻塞 parser_thread, 期间 RT 冻结 motion queue
     // G28 后续段在 homing 完成后继续解析 (v2: homing_shift 已重新锚定, home_offset 常量不动)
     if(is_g28_block){
+        /* 手轮模拟会话 (2026-12-08): G28 整行跳过 — 回零会阻塞 parser 并驱动轴回到
+         * 参考点, 而此刻机器正被手轮停在程序路径的任意位置, 不能回零。 */
+        if (g_parser_ctrl.hw_verify) {
+            printf("[Parser] G28: 手轮模拟中跳过回零 (源行 %d)\n", g_current_line_no);
+            return 0;
+        }
         if(!g_homing_cfg.enabled || g_homing_cfg.order_count == 0){
             printf("[Parser] G28: homing 未配置, 调 SMC_ConfigHomingAll 先\n");
             atomic_store_explicit(&g_sys_alarm_state, 1, memory_order_release);
@@ -2885,6 +2953,8 @@ OSAL_THREAD_FUNC parser_thread_func(void *arg){
                 if (atomic_exchange_explicit(&g_parser_ctrl.stop_flush_pending, 0,
                                              memory_order_acq_rel))
                     g_interpolator.pause_request = 0;
+                g_parser_ctrl.hw_verify = 0;   /* 手轮模拟: 加载失败, 会话意图随之撤销 */
+                g_parser_ctrl.hw_park = 0;
                 g_parser_ctrl.is_running=0;
                 continue;
             }
@@ -3036,12 +3106,38 @@ OSAL_THREAD_FUNC parser_thread_func(void *arg){
             }
             api_flush_planner();
 
+            /* 手轮模拟 (2026-12-08): 文件尾没有 M30/M02 — 同样等操作员把手轮摇到路径
+             * 末端后停放, 直到关闭模拟。中止路径 (Stop/报警) 不停放。 */
+            if (g_parser_ctrl.hw_verify && !abort_file) {
+                while (!is_trajectory_finished() && !g_parser_ctrl.abort_request
+                       && atomic_load_explicit(&g_sys_alarm_state,
+                                               memory_order_relaxed) == 0) {
+                    osal_usleep(50000);
+                }
+                g_parser_ctrl.hw_park = 1;     /* 排空后才算末尾停放 (同 M30 分支) */
+                while (g_parser_ctrl.hw_verify && !g_parser_ctrl.abort_request
+                       && atomic_load_explicit(&g_sys_alarm_state,
+                                               memory_order_relaxed) == 0) {
+                    osal_usleep(50000);
+                }
+                g_parser_ctrl.hw_park = 0;
+                /* 报警退出: 先撤销意图; 等 RT 收尾统一放在退出路径末尾 (同 M30 分支) */
+                if (!g_parser_ctrl.abort_request) g_parser_ctrl.hw_verify = 0;
+            }
+            /* 会话意图先行撤销, 并保证残余段被清: 下面提交的清队列请求会让 RT 退出
+             * 会话 (模式位由 RT 独占清除, 这里不直接写 mode_flags)。 */
+            const int hw_session = (g_parser_ctrl.hw_verify != 0);
+            /* 本轮是否为手轮模拟会话 (模式位仍置): 解析器退出后要等 RT 清完再离开 */
+            const int hw_wait_rt = (g_interpolator.mode_flags & SMC_MODE_HW_VERIFY) != 0;
+            g_parser_ctrl.hw_verify = 0;
+            g_parser_ctrl.hw_park = 0;
+
             // ---- 2026-11-25 程序 Stop 收尾: 此后 parser 不再入队 (运动段唯一生产者已停) ----
             // 向 RT 提交 stop_flush_request: 运动中先经 HOLD_BRAKING 刹停 (约 200ms),
             // 到 HOLD_PAUSED 或静止后由 RT 丢弃全部残余段并关工艺输出 (不进报警态)。
             // 必须由 parser 在这里提交, 不能由 API 线程提前提交: 否则 RT 清完队列后
             // parser 仍可能推入残余段 (Hazard 2 同类撕裂)。
-            const int stop_pending =
+            const int stop_pending = hw_session ||
                 atomic_exchange_explicit(&g_parser_ctrl.stop_flush_pending, 0,
                                          memory_order_acq_rel);
             if (stop_pending) {
@@ -3105,6 +3201,11 @@ OSAL_THREAD_FUNC parser_thread_func(void *arg){
 
             g_parser_ctrl.is_running=0; // 处理完成后重置状态
             g_parser_ctrl.abort_request=0; // 重置中止请求
+
+            /* 手轮模拟: 解析器已退出, RT 这时才清会话模式位 (RT 收尾条件含 !is_running)
+             * — 等它清完再回到空闲, 保证 SimActive=false 之后解析器确已停止, 可以立即
+             * 重新开始 (否则紧接的启动会撞上"程序正在运行")。 */
+            if (hw_wait_rt) hwsim_wait_rt_idle();
         }
 
         osal_usleep(50000); // 主循环每50ms检查一次状态

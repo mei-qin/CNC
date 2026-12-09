@@ -192,6 +192,18 @@ typedef enum {
     OV_CFG_HOMING_ORDER,     /* String: 回零顺序, 如 "ZXYBC"; 空串 = 未配置 */
     OV_CFG_HOMING_AUTO_INIT, /* Int32: 1 = 上电自动回零 */
     OV_CFG_KIN_APPLIED,      /* Boolean: [kinematics] 四项齐全且已应用 (false = RTCP 不可用) */
+    /* ---- 手轮模拟 (2026-12-08): CNC.Mpg.Sim* 状态面 (SMC_HwVerifyStatus 同源, RT best-effort) ---- */
+    OV_HWSIM_ACTIVE,         /* Boolean: 会话中 (SMC_MODE_HW_VERIFY 已置) */
+    OV_HWSIM_STATE,          /* Int32: 0 未激活 / 1 静止待手轮 / 2 前进 / 3 倒退 / 4 收尾中 */
+    OV_HWSIM_FLAGS,          /* Int32: bit0 已到路径末端 / bit1 历史环溢出 / bit2 正按规划剖面走 */
+    OV_HWSIM_DIRECTION,      /* Int32: 自动前进/后退方向 0 停 / 1 前进 / 2 后退 */
+    OV_HWSIM_SPEED,          /* Double: 实际速度 mm/s (带符号) */
+    OV_HWSIM_POS,            /* Double: 当前位置沿路径的长度 mm (会话起点 = 0) */
+    OV_HWSIM_DETENTS,        /* Int32: 累计格数 (带符号) */
+    OV_HWSIM_MAX_SPEED,      /* Double: 模拟最高速度 mm/s */
+    OV_HWSIM_LAST_RC,        /* Int32: 最近一次 Sim* 方法的内核返回码 (0=成功)。
+                              * 方法出参固定 Boolean, 拒绝原因走本节点 (同退限
+                              * LastRetreatReason 的做法), 上位机失败后读它给提示 */
     OV_KIND_COUNT
 } OpcVarKind;
 
@@ -244,13 +256,24 @@ typedef enum {
     OM_OVERTRAVEL_STOP,
     /* ---- 回零配置 (2026-12-06, 契约 §18.2): 走 config_cb 写保护, Int32 生效码 ---- */
     OM_CONFIG_SET_HOMING,
-    OM_CONFIG_SET_HOMING_ORDER
+    OM_CONFIG_SET_HOMING_ORDER,
+    /* ---- 手轮模拟 (2026-12-08): CNC.Mpg.SimStart/SimStop/SimRun/SimConfig
+     *      (Boolean out, 运行时语义 — 刻意不入写保护, 与 MPG/Laser 同类) ---- */
+    OM_HWSIM_START,
+    OM_HWSIM_STOP,
+    OM_HWSIM_RUN,
+    OM_HWSIM_CONFIG
 } OpcMethodKind;
 
 /* P3: 配置写保护 (server 级开关, 仿 Fanuc PWE 参数写使能)。
  * 默认 1=保护: 所有 CNC.Config Set 方法拒绝 (-2);
  * 客户端写 CNC.Config.WriteProtect=false 解锁。通道安全策略, 不入档案。 */
 static int g_cfg_write_protect = 1;
+
+/* 手轮模拟 (2026-12-08): 最近一次 CNC.Mpg.Sim* 方法的内核返回码 (0=成功)。
+ * 方法出参固定 Boolean, 拒绝原因经 CNC.Mpg.SimLastRc 供上位机读取。
+ * @Thread-Safety: server 线程方法回调单写单读 (open62541 server 单线程模型)。 */
+static UA_Int32 g_hwsim_last_rc = 0;
 
 typedef struct {
     uint8_t kind;      /* OpcVarKind / OpcMethodKind */
@@ -1030,6 +1053,50 @@ opcua_ds_read(UA_Server *server, const UA_NodeId *sessionId, void *sessionContex
         break;
     }
 
+    /* ---- 手轮模拟 (2026-12-08): CNC.Mpg.Sim* 状态面, SMC_HwVerifyStatus 同源
+     * (g_hwsim 为 RT 单写者, 此处 best-effort 读, 仅显示用)。
+     * @Thread-Safety: 只读; active 取快照 mode_flags (与 Machine.Mode 同源)。 ---- */
+    case OV_HWSIM_ACTIVE: {
+        UA_Boolean v = (UA_Boolean)((snap.mode_flags & SMC_MODE_HW_VERIFY) != 0);
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        break;
+    }
+    case OV_HWSIM_STATE:
+    case OV_HWSIM_FLAGS:
+    case OV_HWSIM_DIRECTION:
+    case OV_HWSIM_SPEED:
+    case OV_HWSIM_POS:
+    case OV_HWSIM_DETENTS:
+    case OV_HWSIM_MAX_SPEED: {
+        SmcHwVerifyStatusRes st;
+        SMC_HwVerifyStatus(&st);
+        if (ctx->kind == OV_HWSIM_STATE) {
+            UA_Int32 v = (UA_Int32)st.state;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        } else if (ctx->kind == OV_HWSIM_FLAGS) {
+            UA_Int32 v = (UA_Int32)st.flags;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        } else if (ctx->kind == OV_HWSIM_DIRECTION) {
+            UA_Int32 v = (UA_Int32)st.direction;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        } else if (ctx->kind == OV_HWSIM_SPEED) {
+            sc = UA_Variant_setScalarCopy(&value->value, &st.speed_mm_s, &UA_TYPES[UA_TYPES_DOUBLE]);
+        } else if (ctx->kind == OV_HWSIM_POS) {
+            sc = UA_Variant_setScalarCopy(&value->value, &st.path_pos_mm, &UA_TYPES[UA_TYPES_DOUBLE]);
+        } else if (ctx->kind == OV_HWSIM_DETENTS) {
+            UA_Int32 v = (UA_Int32)st.detents;
+            sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        } else {
+            sc = UA_Variant_setScalarCopy(&value->value, &st.max_speed_mm_s, &UA_TYPES[UA_TYPES_DOUBLE]);
+        }
+        break;
+    }
+    case OV_HWSIM_LAST_RC: {
+        UA_Int32 v = g_hwsim_last_rc;
+        sc = UA_Variant_setScalarCopy(&value->value, &v, &UA_TYPES[UA_TYPES_INT32]);
+        break;
+    }
+
     case OV_AXIS_REFERENCED: {
         /* 参考点 (2026-12-03): 快照 v7, 该轴 G53 是否已建立 */
         UA_Boolean v = (ctx->axis_idx >= 0 && ctx->axis_idx < AXIS_NUM)
@@ -1587,6 +1654,45 @@ opcua_method_cb(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
             int    en = *(UA_Boolean *)input[2].data ? 1 : 0;
             ok = (SMC_MpgConfigure(vm, fr, en) == 0);
         }
+        break;
+    }
+
+    /* ==================== 手轮模拟 (2026-12-08): 沿程序路径的手轮连续跟随 ====================
+     * 四个方法的内核返回码都记入 g_hwsim_last_rc (经 CNC.Mpg.SimLastRc 可读):
+     * 出参 Boolean 只表达成败, 拒绝原因 (-1..-6) 由此节点带给上位机。
+     * 返回码语义见 inc/smc_api.h SMC_HwVerify* 注释 (契约 §31 同文)。 */
+    case OM_HWSIM_START:
+        /* 无入参。已加载的主程序以手轮跟随方式运行 (前置检查同 Program.Start)。 */
+        g_hwsim_last_rc = SMC_HwVerifyStart();
+        ok = (g_hwsim_last_rc == 0);
+        break;
+    case OM_HWSIM_STOP:
+        /* 无入参。运行中 = 程序 Stop; 末尾停放中 = 解除停放走正常收尾。 */
+        g_hwsim_last_rc = SMC_HwVerifyStop();
+        ok = (g_hwsim_last_rc == 0);
+        break;
+    case OM_HWSIM_RUN: {
+        /* in: Int32 direction (0 停 / 1 前进 / 2 后退), Double speedMmS (>0)。
+         * 界面虚拟手轮"按住"用: 500ms 租约, 客户端须周期性重发 (界面每 80ms)。 */
+        if (inputSize != 2 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_INT32]) ||
+            !UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_DOUBLE]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        {
+            int32_t dir = *(UA_Int32 *)input[0].data;
+            double  spd = *(UA_Double *)input[1].data;
+            g_hwsim_last_rc = SMC_HwVerifyRun((int)dir, spd);
+            ok = (g_hwsim_last_rc == 0);
+        }
+        break;
+    }
+    case OM_HWSIM_CONFIG: {
+        /* in: Double maxSpeedMmS (>0, <=5000; 默认 25)。模拟最高速度, 不入档案。 */
+        if (inputSize != 1 ||
+            !UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_DOUBLE]))
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        g_hwsim_last_rc = SMC_HwVerifyConfig(*(UA_Double *)input[0].data);
+        ok = (g_hwsim_last_rc == 0);
         break;
     }
 
@@ -2776,6 +2882,40 @@ static void build_address_space(UA_Server *s)
         };
         add_method(s, "Mpg.Config", ns_mpg, "Config", "MPG planner configuration",
                    OM_MPG_CONFIG, in, 3);
+    }
+
+    /* ---- 手轮模拟 (2026-12-08): CNC.Mpg.Sim* 状态面 9 变量 + 4 方法 ----
+     * 语义: 已加载程序以手轮跟随方式运行 (顺时针前进/逆时针原路倒退, 可停在段中间,
+     * M 段不入队, 工艺输出强制关)。方法返回 Boolean, 拒绝原因读 SimLastRc
+     * (内核返回码原值, 见 inc/smc_api.h SMC_HwVerifyStart/Stop/Run/Config)。
+     * SimRun 带 500ms 租约。 */
+    add_var(s, "Mpg.SimActive",    ns_mpg, "SimActive",    &UA_TYPES[UA_TYPES_BOOLEAN].typeId, OV_HWSIM_ACTIVE,    -1, false, -1);
+    add_var(s, "Mpg.SimState",     ns_mpg, "SimState",     &UA_TYPES[UA_TYPES_INT32].typeId,   OV_HWSIM_STATE,     -1, false, -1);
+    add_var(s, "Mpg.SimFlags",     ns_mpg, "SimFlags",     &UA_TYPES[UA_TYPES_INT32].typeId,   OV_HWSIM_FLAGS,     -1, false, -1);
+    add_var(s, "Mpg.SimDirection", ns_mpg, "SimDirection", &UA_TYPES[UA_TYPES_INT32].typeId,   OV_HWSIM_DIRECTION, -1, false, -1);
+    add_var(s, "Mpg.SimSpeed",     ns_mpg, "SimSpeed",     &UA_TYPES[UA_TYPES_DOUBLE].typeId,  OV_HWSIM_SPEED,     -1, false, -1);
+    add_var(s, "Mpg.SimPos",       ns_mpg, "SimPos",       &UA_TYPES[UA_TYPES_DOUBLE].typeId,  OV_HWSIM_POS,       -1, false, -1);
+    add_var(s, "Mpg.SimDetents",   ns_mpg, "SimDetents",   &UA_TYPES[UA_TYPES_INT32].typeId,   OV_HWSIM_DETENTS,   -1, false, -1);
+    add_var(s, "Mpg.SimMaxSpeed",  ns_mpg, "SimMaxSpeed",  &UA_TYPES[UA_TYPES_DOUBLE].typeId,  OV_HWSIM_MAX_SPEED, -1, false, -1);
+    add_var(s, "Mpg.SimLastRc",    ns_mpg, "SimLastRc",    &UA_TYPES[UA_TYPES_INT32].typeId,   OV_HWSIM_LAST_RC,   -1, false, -1);
+    add_method(s, "Mpg.SimStart", ns_mpg, "SimStart",
+               "start handwheel simulation of the loaded program", OM_HWSIM_START, NULL, 0);
+    add_method(s, "Mpg.SimStop", ns_mpg, "SimStop",
+               "stop handwheel simulation (program Stop mid-run / release at end)", OM_HWSIM_STOP, NULL, 0);
+    {
+        UA_Argument in[2] = {
+            arg_in_int32("direction",  "0=stop 1=forward 2=backward"),
+            arg_in_double("speedMmS",   "auto-run speed mm/s (>0); 500ms lease, resend periodically"),
+        };
+        add_method(s, "Mpg.SimRun", ns_mpg, "SimRun",
+                   "auto forward/backward for the on-screen handwheel", OM_HWSIM_RUN, in, 2);
+    }
+    {
+        UA_Argument in[1] = {
+            arg_in_double("maxSpeedMmS", "max speed mm/s (>0, <=5000, default 25)"),
+        };
+        add_method(s, "Mpg.SimConfig", ns_mpg, "SimConfig",
+                   "handwheel simulation max speed", OM_HWSIM_CONFIG, in, 1);
     }
 
     /* ---- 轴对象 (按 kernel_init 配置的拓扑动态创建) ---- */
